@@ -1,16 +1,18 @@
 # NVHive — Privacy Policy
 
 **Effective Date:** 2026-03-31
-**Version:** 1.0
+**Version:** 1.1
+**Last updated:** 2026-11-30 (factual corrections: what leaves the device, NVIDIA, storage paths)
 
 ## Summary
 
-NVHive is a local-first tool. We don't run servers, don't collect telemetry, and don't see your data. Your queries go directly from your device to the AI provider you choose — we're not in the middle.
+NVHive is a local-first tool. We don't run servers, don't collect telemetry, and don't see your data. A query answered by a cloud model goes directly from your device to that provider — we're not in the middle. The table under "What Leaves Your Device" lists every case, including the keyless free tier that is on by default.
 
 ## What NVHive Stores (on YOUR device only)
 
-Paths are under `$NVH_HOME` (default `~/.nvh`; a plain `pip install` keeps
-config in `~/.hive/`).
+Paths are under `$NVH_HOME` (default `~/.nvh`). Versions before 0.44 kept
+data in `~/.hive/`; 0.44 and later copy it into `$NVH_HOME` once and do not
+read the old place again.
 
 | Data | Location | Purpose |
 |---|---|---|
@@ -27,16 +29,28 @@ config in `~/.hive/`).
 
 | When | What is sent | Where | Your control |
 |---|---|---|---|
-| Cloud AI query | Your prompt text | The AI provider you selected | Choose provider, or use `nvh ask --local` for local-only |
+| A cloud model answers | The prompt: your message, the earlier turns of that conversation, and the context the Wizard adds (see below) | A provider you added a key for; or, when no local model and no keyed provider can answer, **LLM7** (`api.llm7.io`), the keyless free tier that is enabled by default | `nvh ask --local` keeps a query on the machine; set `enabled: false` on the `llm7` entry in `$NVH_HOME/config/config.yaml` to remove the keyless tier |
+| An image attached in chat | The image and your question | The local vision model first; a cloud vision model (OpenAI, Google or Anthropic) only if you have that provider's key and the local path cannot answer | No cloud key, no upload |
+| Hold-to-talk dictation | The recorded clip | Groq (Whisper), only when the local speech model is not installed and a Groq key is configured; the line under the mic names the path before you press it | Install the `voice` extra for local speech-to-text |
+| Image generation | Your image prompt | NVIDIA's hosted image endpoint when an NVIDIA key is set; otherwise the local ComfyUI | The confirmation card names the backend before anything runs |
+| Tools you connect | What each tool call carries (a Home Assistant service call, the arguments of an MCP tool) | The Home Assistant or MCP server you configured | A call that changes something asks first; an MCP tool runs unattended only if you listed it under that server's `auto_approve` |
 | Provider signup | Your email | The provider's signup page | You enter it directly on their site |
-| Web search | Search query | DuckDuckGo/Brave/Google | Configurable engine choice |
+| Web search | Search query | DuckDuckGo by default; SearXNG or Brave if you configure one | Configurable backend |
 | URL fetch | The URL | The target website | Only when you explicitly request it |
+| Model install | The model name | Ollama's registry (Hugging Face for the speech model) | Only when you install a model |
 | `nvh update` | Git pull request | GitHub | Only when you run update |
+
+**What the Wizard adds to a prompt.** To answer about your machine the Wizard
+puts facts about it in the prompt: GPU and driver, operating system, the
+storage paths nvHive uses, installed models, enabled providers, recent job
+results and, when it searches your vault or ingested documents, the passages
+it found. With a local model none of this leaves the machine. When a Wizard
+turn is answered by a cloud provider, that context is sent with it.
 
 ## What NEVER Leaves Your Device
 
 - Your API keys (stored locally, sent only to the respective provider)
-- Your conversation history
+- Your conversation history as a whole (the earlier turns of the conversation you are in are part of the prompt, as above)
 - Your memory/preferences
 - Your knowledge base documents
 - Your configuration
@@ -56,7 +70,7 @@ When you use a cloud AI provider through NVHive:
 - Your prompts are sent directly to that provider's API
 - The provider's own privacy policy governs how they handle your data
 - Some providers may use your data for model training (check their policies)
-- NVHive does not add, modify, or store your prompts beyond local caching
+- NVHive stores your prompts only locally (history, cache); the Wizard adds the context described under "What Leaves Your Device" to what it sends
 
 ### Provider Privacy Policies
 - OpenAI: https://openai.com/privacy
@@ -70,7 +84,7 @@ When you use a cloud AI provider through NVHive:
 - NVHive uses NVIDIA's NVML library for GPU detection (local only)
 - Nemotron models are downloaded from Ollama's registry and run locally
 - GPU diagnostic data (`nvh status --report --nvidia-report`) stays on your device unless you choose to share it
-- NVHive does not send any data to NVIDIA
+- NVHive sends nothing to NVIDIA unless you add an NVIDIA API key. With one, NVIDIA is a cloud provider like the others: prompts routed to NVIDIA-hosted models, and image prompts when hosted image generation is used, go to NVIDIA's API
 
 ## Children
 
@@ -79,8 +93,8 @@ NVHive is a developer tool intended for users aged 13+. We do not knowingly coll
 ## Your Rights
 
 Since all data is stored locally on your device:
-- **Access**: Read your data under `$NVH_HOME` (and `~/.hive/` for a plain pip install)
-- **Delete**: `rm -rf "$NVH_HOME" ~/.hive` removes everything
+- **Access**: Read your data under `$NVH_HOME`
+- **Delete**: `rm -rf "$NVH_HOME"` removes everything (an install that predates 0.44 may also have left `~/.hive`)
 - **Portability**: Copy `$NVH_HOME` to another machine
 - **Control**: You choose which providers to use and what data to share
 
@@ -117,8 +131,9 @@ if a caller tries to pass it:
 # show the current state
 cat $NVH_HOME/telemetry/events.jsonl
 
-# disable and wipe
-nvh telemetry --disable   # not yet wired; use: rm -rf $NVH_HOME/telemetry
+# disable and wipe (there is no `nvh telemetry` command)
+unset NVH_TELEMETRY
+rm -rf "$NVH_HOME/telemetry"
 ```
 
 The bundle produced by `nvh status --report --live` includes a *summary* of the
