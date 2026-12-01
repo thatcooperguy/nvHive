@@ -21,7 +21,7 @@
  */
 
 import { useEffect, useState } from 'react';
-import { getBudgetStatus } from '@/lib/api';
+import { CONVERSATIONS_CHANGED_EVENT, getBudgetStatus } from '@/lib/api';
 import { SESSION_START_KEY, sessionCostFromStatus } from '@/lib/sessionCost';
 import type { BudgetStatus } from '@/lib/types';
 
@@ -77,9 +77,16 @@ export default function SessionCostPill({ className = '' }: { className?: string
     };
     void load();
     const handle = window.setInterval(() => void load(), LEDGER_POLL_MS);
+    // A finished turn announces itself (the Wizard thread fires this event
+    // on `done`, after the server wrote the ledger row): re-read then, so
+    // the pill says "local only" right after a local answer instead of up
+    // to a minute later.
+    const onTurn = () => void load();
+    window.addEventListener(CONVERSATIONS_CHANGED_EVENT, onTurn);
     return () => {
       cancelled = true;
       window.clearInterval(handle);
+      window.removeEventListener(CONVERSATIONS_CHANGED_EVENT, onTurn);
     };
   }, [start]);
 

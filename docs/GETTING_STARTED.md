@@ -16,7 +16,9 @@ curl -sSL https://raw.githubusercontent.com/thatcooperguy/nvHive/main/install.sh
 The installer:
 
 1. Picks a persistent home for `NVH_HOME` (see below), creates a self-contained
-   venv under `$NVH_HOME/venv` and clones the source to `$NVH_HOME/repo`.
+   venv under `$NVH_HOME/venv`, clones the source to `$NVH_HOME/repo` and
+   installs it with the `serve`, `nvidia`, `rag` (PDF ingest) and `mcp`
+   extras. The browser opens on the chat home; setup lives at `/setup`.
 2. Detects the GPU with `nvidia-smi` and picks a local chat model that fits
    the VRAM ([MODELS.md](MODELS.md)). `NVH_INSTALL_MODEL_DOWNLOAD=0` skips
    the download.
@@ -169,8 +171,12 @@ Everything the installer does works as an unprivileged user; nothing needs
 - **Node.js** — `nvh webui` installs Node 22 under `NVH_HOME` when the system
   has none.
 - **Ports** — defaults are 11434 (Ollama), 8000 (API), 3000 (WebUI); all
-  unprivileged. Port 80 is skipped automatically. `nvh serve --host 0.0.0.0`
-  exposes the API on the network — set `HIVE_API_KEY` first.
+  unprivileged, all bound to `127.0.0.1`. Port 80 is skipped automatically.
+  `nvh serve --host 0.0.0.0` exposes the API on the network — set
+  `HIVE_API_KEY` first. `nvh webui --host 0.0.0.0` (or `NVH_WEBUI_HOST`)
+  exposes the WebUI, which proxies the API, so the same rule applies.
+- **After a reboot** — nothing starts by itself: `nvh services start --open`
+  brings Ollama, the API and the WebUI back (bare `nvh` is the terminal chat).
 - **Browser** — `nvh webui` honours `NVH_BROWSER`, then a rootless Firefox
   under `$NVH_HOME/apps/firefox`, then system browsers. It installs that
   Firefox itself on Linux x86_64 unless `NVH_FIREFOX_AUTO_INSTALL=0`.
@@ -317,8 +323,11 @@ nvh repair              # safe, idempotent repairs; never sudo, never deletes as
 ```
 
 Logs are under `$NVH_HOME/logs/` (`install.log`, `api-server.log`,
-`nvhive.log`). The dashboard's **Debug Report** button produces the same
-redacted bundle as `nvh status --report`.
+`nvhive.log`). The dashboard's **Debug Report** button shows a report you can
+copy into an issue (service probes, log tails and `nvh status --deep`), with
+API keys, tokens and passwords masked as `[redacted]` and your home folder
+shown as `~`; the masking is by pattern, so read it before you post it.
+`nvh status --report` writes the fuller JSON support bundle.
 
 | Symptom | Fix |
 |---|---|

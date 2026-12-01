@@ -137,3 +137,10 @@ click-blocks the sprite, bubble and menu instead of leaving them floating on
 top of it. The 120px bottom offset — not the z-index — is what keeps the
 sprite clear of the chat and Wizard composers' Send buttons. If you add a new
 full-screen overlay, give it `z-50` or higher.
+
+The sprite never blocks a click on the page under it: its wrapper takes no
+pointer events (only the sprite, its bubble and its menu do), and `Mascot`
+publishes the width it occupies as the CSS variable `--nvh-mascot-gutter`
+(`web/lib/mascotGutter.ts`), which a page with a right-hand action column pads
+by. The Models page does, so its **Install** buttons stay clear of the sprite
+at every width; before 0.47.1 the sprite sat on top of them.

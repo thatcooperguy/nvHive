@@ -23,6 +23,15 @@
  * with their Send button flush right, so the bottom OFFSET — not z-index —
  * is what keeps the sprite clear of them.
  *
+ * Clicks: the fixed wrapper takes no pointer events; only what is drawn
+ * does (the sprite button, the bubble, the menu), so the empty part of the
+ * wrapper's box, beside the sprite while a bubble is up, lets clicks
+ * through to the page. A page whose rows end in a button under the sprite
+ * (Models' Install column) keeps out of the strip itself: this component
+ * publishes the strip's width on <html> (lib/mascotGutter.ts) and the page
+ * pads its right side by it. The bubble still covers what is behind it
+ * until it times out or is dismissed, like any toast.
+ *
  * Layering: z-index 39. That is above normal page content and BELOW every
  * overlay that must be able to cover it: the chat page's mobile sidebar
  * backdrop (z-40) and drawer (z-50), CreateAgentModal / the providers modal
@@ -52,13 +61,19 @@ import {
   useMascotStore,
   writeMascotHidden,
 } from '@/lib/mascot';
+import {
+  MASCOT_GUTTER_VAR,
+  MASCOT_HIDDEN_DOT_PX,
+  MASCOT_RIGHT_OFFSET,
+  mascotGutter,
+} from '@/lib/mascotGutter';
 
 const MANIFEST_URL = '/mascot/manifest.json';
 /** See the "Layering" note above before changing this. */
 export const MASCOT_Z_INDEX = 39;
 const CORNER: React.CSSProperties = {
   position: 'fixed',
-  right: '0.75rem',
+  right: MASCOT_RIGHT_OFFSET,
   bottom: '7.5rem',
   zIndex: MASCOT_Z_INDEX,
 };
@@ -98,6 +113,19 @@ export default function Mascot() {
       cancelled = true;
     };
   }, []);
+
+  // Tell pages how wide a strip the mascot stands in (see "Clicks" above).
+  // It follows the live manifest, because an approved sprite may be wider
+  // than the placeholder, and shrinks to the dot when the mascot is hidden.
+  const widgetWidth = hidden ? MASCOT_HIDDEN_DOT_PX : manifest.frameWidth;
+  useEffect(() => {
+    if (!mounted) return;
+    const root = document.documentElement;
+    root.style.setProperty(MASCOT_GUTTER_VAR, mascotGutter(widgetWidth));
+    return () => {
+      root.style.removeProperty(MASCOT_GUTTER_VAR);
+    };
+  }, [mounted, widgetWidth]);
 
   // First-run nudge: the setup page is where a fresh install lands. Once per
   // browser session (the store dedupes by id and skips a hidden mascot).
@@ -204,8 +232,8 @@ export default function Mascot() {
         className="opacity-50 hover:opacity-100 transition-opacity"
         style={{
           ...CORNER,
-          width: 14,
-          height: 14,
+          width: MASCOT_HIDDEN_DOT_PX,
+          height: MASCOT_HIDDEN_DOT_PX,
           background: '#76B900',
           clipPath: 'polygon(50% 0%, 100% 25%, 100% 75%, 50% 100%, 0% 75%, 0% 25%)',
         }}
@@ -240,12 +268,20 @@ export default function Mascot() {
   const label = MASCOT_STATE_LABELS[state];
 
   return (
-    <div ref={rootRef} style={CORNER} className="flex flex-col items-end" onBlur={onRootBlur}>
+    // pointer-events-none here, -auto on the bubble and the sprite: the
+    // wrapper is as wide as the bubble, and the empty part of that box beside
+    // the sprite must not swallow clicks meant for the page under it.
+    <div
+      ref={rootRef}
+      style={CORNER}
+      className="pointer-events-none flex flex-col items-end"
+      onBlur={onRootBlur}
+    >
       {tip && (
         <div
           role="status"
           aria-live="polite"
-          className="mb-2 flex items-start gap-2 rounded-md border px-3 py-2 text-xs leading-snug shadow-lg"
+          className="pointer-events-auto mb-2 flex items-start gap-2 rounded-md border px-3 py-2 text-xs leading-snug shadow-lg"
           style={{
             maxWidth: 240,
             background: 'var(--bg-card)',
@@ -266,7 +302,7 @@ export default function Mascot() {
           </button>
         </div>
       )}
-      <div className="relative" onKeyDown={onWidgetKeyDown}>
+      <div className="pointer-events-auto relative" onKeyDown={onWidgetKeyDown}>
         <button
           ref={triggerRef}
           type="button"

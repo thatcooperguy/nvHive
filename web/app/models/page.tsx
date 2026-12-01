@@ -13,6 +13,17 @@
  * "fits your GPU" verdict + disk estimate before you download — the
  * LM Studio / Jan experience, but on the rented GPU desktop nvHive
  * provisioned rootlessly.
+ *
+ * An install is this page's own streaming request, with no job behind it
+ * yet (lib/modelPulls.ts says what that means for leaving the page): the
+ * row says so under its bar, and a reload or tab close asks first because
+ * that is the one way of leaving that stops the download. The asking is
+ * `pullModelStream`'s (lib/api.ts), not this page's: the request goes on
+ * when another nvHive page is opened, and the prompt has to go with it.
+ *
+ * The content column pads its right side by the mascot's strip
+ * (lib/mascotGutter.ts) so no Install or Remove button scrolls under the
+ * sprite.
  */
 
 import { useCallback, useEffect, useState } from 'react';
@@ -25,6 +36,8 @@ import {
   type InstalledModel,
   type ModelFitEntry,
 } from '@/lib/api';
+import { clearOfMascotPadding } from '@/lib/mascotGutter';
+import { PULL_STAYS_WITH_TAB_NOTE } from '@/lib/modelPulls';
 
 function fmtDisk(gb: number | null | undefined): string {
   if (gb === null || gb === undefined) return '—';
@@ -140,7 +153,12 @@ export default function ModelsPage() {
           </button>
         }
       />
-      <div className="mx-auto max-w-5xl space-y-8 p-6">
+      {/* max-w-5xl is 64rem and p-6 is 1.5rem: the right padding grows past
+          p-6 only where the centred column would otherwise reach the mascot. */}
+      <div
+        className="mx-auto max-w-5xl space-y-8 p-6"
+        style={{ paddingRight: clearOfMascotPadding({ maxWidth: '64rem', basePadding: '1.5rem' }) }}
+      >
         <p className="text-xs leading-relaxed text-[#525252] dark:text-[#a3a3a3]">
           Browse and install local models. Each catalog row shows whether it fits your detected
           VRAM and how much disk it needs before you download. Models live in Ollama under{' '}
@@ -258,6 +276,9 @@ export default function ModelsPage() {
                             </div>
                             <p className="mt-1 font-mono text-[10px] text-[#737373] dark:text-[#a3a3a3]">
                               {pull.percent != null ? `${pull.percent}%` : pull.status}
+                            </p>
+                            <p className="mt-1 text-[10px] text-[#737373] dark:text-[#a3a3a3]">
+                              {PULL_STAYS_WITH_TAB_NOTE}
                             </p>
                           </>
                         )}

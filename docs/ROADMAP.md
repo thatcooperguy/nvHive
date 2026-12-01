@@ -43,7 +43,8 @@ this page is the short version. Features are listed once each.
 | 0.45 | refresh completion | **shipped 2026-11-01.** The three refresh items re-scoped from 0.44: price, context and capability flags derived from LiteLLM at load (`nvh/providers/registry.py`; `LITELLM_LOCAL_MODEL_COST_MAP=True` is exported at import so the table is the bundled one, and a row nothing prices loads as "cost unknown" rather than free); a live `/v1/models` intersection with each provider's `GET /models`, plus a weekly, non-blocking `model-currency.yml` that also covers the cloud defaults, the Ollama tier tags and the playbook snapshot; a regenerated cloud catalog (`scripts/gen_capabilities.py --check`) with a `source:` line on every override and `nvh/config/model_overrides.json` for the rows LiteLLM lacks. With them, the rest of the refresh (#132): `ProviderSpec` absorbs the last hand-typed provider copies (the config template, the server's key and URL maps, the CLI advisor list, the setup page's provider cards) behind `tests/test_single_provider_table.py`, and the three installers write `config.yaml` from `generate_default_config()` instead of heredocs. Spark hygiene that needs no hardware: playbooks re-extracted from today's upstream with `scripts/check_playbook_upstream.py` against a committed snapshot, sha256-verified downloads and the VS Code manifest check, cancel between playbook steps, the privileged tier refusing in plain words on Windows and macOS, an ARM64-aware `install.ps1`, a `legacy_homes` row in `nvh status --deep`, derived agent cost, one native tool-instruction block under function calling with `Engine.query(exclude_providers=...)`, generated CONFIGURATION.md blocks (`scripts/gen_config_doc.py`), `nvh.data` loaders for the catalog, benchmark and workflow files, and a hermetic test suite. What was held out of this tag is listed, with the reason for each, in the 0.46 row; the `LOCAL_MODEL_TIERS` qwen3.6 review is an owner decision (Known follow-ups) |
 | 0.46 | add (second re-scope) | **shipped 2026-11-02.** Seven of the eight add items planned for 0.44 and moved to 0.45 in September ship here, on their second re-scope (#133): a Wizard `ask_user` tool that pauses a turn with a question card; a `remember` tool with `/v1/vault/notes` and a Memory filter on `/vault`; `generate_image` (NVIDIA-hosted or local ComfyUI; the paid path only within the profile cost ceiling); the standard-path OpenAI endpoints and `nvh launch <tool>`; durable schedules under `NVH_HOME` with `/v1/schedules` and a `/schedules` page; session cost against the hourly desktop rate; hold-to-talk speech-to-text and Read aloud in the WebUI. The eighth, one chat surface, is re-scoped to 0.47: the Wizard thread was extracted to `web/components/chat/WizardThread.tsx` and resumes from `?conversation=` or `?c=`, but the shell merge (C1b) was held because O9 was not confirmed before the tag, so `/wizard` stays a page and the `/query` and `/council` redirects stay with it, re-dated to retire together with the one-release `/wizard` redirect that follows the merge (O14; its 0.47 date assumed a 0.46 merge and is the owner's to re-set). The design is [proposals/ADDS_0_46_DESIGN_2026-11.md](proposals/ADDS_0_46_DESIGN_2026-11.md): four gate-able waves with disjoint file ownership and fourteen owner decisions, each with a default that applied when unanswered, except O9, whose yes had to be explicit and was not given. Wave A (schemas and hygiene): every vault memory note is an `nvh-memory/1` record with a stable id and `state/schedules.json` an `nvh-schedules/2` store, both documented by generated blocks in [CONFIGURATION.md](CONFIGURATION.md#memory-records-nvh-memory1); `nvh/api/deps.py`; the standard `/v1/chat/completions`, `/v1/completions` and `/v1/anthropic/v1/messages` paths; `bind_host`, `auth_mode` and `key_required` on `/v1/health`; the Anthropic proxy and the integrations scan behind the key; streamed proxy and Wizard turns budget-checked and written to the ledger. Wave B (server features): the three Wizard tools with `nvh/integrations/imagegen.py` and the authenticated outputs route; schedules run inside the API process behind a heartbeat lock, with the seven `/v1/schedules` routes, `schedule-run` jobs and the `nvh vault` group; `budget.hourly_rate_usd` and the `GET /v1/budget/status?since=` session block; history and tools forwarded through the OpenAI-compatible handler. Wave C (the web surfaces): the question card, the plan line and inline image render on confirm cards, the `/vault` notes list with its Memory toggle, the session cost pill, the `/schedules` page, the `/integrations` standard-path snippet and the chat surface's move to `web/components/chat/`. Wave D (`nvh launch` and voice): `nvh launch <tool>` with five bundled targets (`claude` registers the MCP server and launches, the other four print their snippet; four client-side refusals read from `/v1/health`), the faster-whisper backend with the four `/v1/voice` routes, the hold-to-talk mic and Read aloud toggle in the composer, the `voice` extra outside `all` with its Windows-on-Arm marker, and the CI steps that audit and smoke them. O6 verdict: the informational arm64 CI step installed faster-whisper 1.2.1 with ctranslate2 4.8.4 and imported it on `ubuntu-24.04-arm` (Python 3.12), and every voice test passed on that runner once a colour-only `--help` assertion was fixed (the last `main` run before the tag), so `nvhive[voice]` ships as the local speech-to-text path: verified by import on the Linux x86_64 and arm64 CI runners (the DGX Spark target, not yet Spark hardware), installable everywhere but Windows on Arm, where the marker leaves it out, it installs nothing and the mic uses Groq Whisper when a key exists. The five items held out of the 2026-11-01 tag rather than slipping it ship here too, each with the gap 0.45 left: the web cost pill's three states (0.45 shipped the API field `cost_known` but the pill did not read it; now it is on every envelope that carries `cost_usd`, the council WebSocket and persisted rows included, and a priced `$0` reads `$0.0000`, an unpriced one `cost unknown`); process-group kill of an in-flight playbook command (0.45 stopped between steps only), with `killed`, `kill_failed` and `timed_out` told apart on the receipt and the vault note; the `--verify` cross-check honouring `exclude_providers` (only `--focus research` passed it in 0.45) and never letting a provider grade its own answer; `setup_catalog`, `profiles` and `setup_agent` reading bundled files through `nvh.data` (they were still on `importlib.resources` directly) behind `tests/test_bundled_data_access.py`; and the pre-0.44 fenced `tool_call` block and bare `{"tool": ..., "args": ...}` object dropped from the agent loop's parser (0.44 said one release and 0.45 still accepted them under `legacy=True`; `parse_tool_calls` has no `legacy` parameter). The `LOCAL_MODEL_TIERS` qwen3.6 review is an owner decision, not scheduled here (Known follow-ups). RTX Spark (Windows on Arm) work waits for hardware facts (#136 Phase C) |
 | 0.47 | simplify | **shipped 2026-11-06.** One chat home: `/` hosts the Wizard as its default mode with Ask, Convene and Poll beside it, `/wizard` is a one-release redirect to `/?c=` (the C1b shell merge held out of 0.46 under O9, given 2026-11-05), every thread link is `/?c=`, the sidebar follows a new Wizard thread and Enter sends in every mode; five sidebar destinations plus a Settings group holding the other pages under plain names, with no route changed; a guided first run in the chat's empty state (the local model, starters from the agent profiles' `starter` field, where the rest lives — the pure `web/lib/firstRun.ts`); one next action on every banner and on every empty, loading and error state, one page header on every page; a README rewritten for the ten-second read and screenshots retaken on the merged home. The 0.46 follow-ups that caused a dead end are closed (`x-api-key` as a second credential spelling, tool-tailed transcripts forwarded as history, `Scheduler._save` under a file lock, session `pairs`, the Groq keyring gate, the `wizard_first_answer` smoke check; each is marked in Known follow-ups), and three first-visit bugs found by taking the screenshots against a live stack are fixed (web defaults on `127.0.0.1`, the welcome-back reconnect off the API's event loop, an auto-restart that confirms before firing and clears its message). `nvh launch claude` is verified. The plan is [proposals/SIMPLIFY_0_47_DESIGN_2026-11.md](proposals/SIMPLIFY_0_47_DESIGN_2026-11.md), worked as the tickets of [proposals/SIMPLIFY_0_47_GAMEPLAN_2026-11.md](proposals/SIMPLIFY_0_47_GAMEPLAN_2026-11.md) by smaller-model sessions with one integrator (#144). Held for 0.48: `/v1/responses`, persistence unification, the three redirects' retirement (O14) |
-| 0.48 | unify | planned; target to be set by the owner. Persistence unification (the two transports and two persistence paths behind the chat become one, the 0.46 design's deferred scope; cards rehydrate on reload with it). The `/query`, `/council` and `/wizard` redirects retire (O14, one release after the merge). A `/v1/responses` endpoint, a translation over the chat-completions handler, so Codex CLI (Responses API only since 0.152) can use nvHive and the `codex` launch target can be verified. `/agents` draws the profiles' `background` and `accent`. The `LOCAL_MODEL_TIERS` qwen3.6 review stays an owner decision |
+| 0.47.1 | first run | **shipped 2026-12-01.** What 0.47 should have been; 0.47.0 was never tagged. Recording the real WebUI for the README showed that the first question a new user asked vanished (the Wizard thread remounted when it created its conversation), and three passes followed: the recordings themselves, an audit of every promise in the README, the docs and this page against the code (264 checked: 95 wired end to end, 81 partial, three missing, the rest deferred, hardware-gated or the owner's; every reported gap re-checked by a second reader), and four adversarial review rounds of the fixes (27 confirmed, then 14 in the fixes for those, then 9, then 8 minor; all fixed or listed below). First run: the first answer shows; the Wizard gets native tool calls with the installed model instead of a text marker it followed only some of the time; the footer names the model that answered; the thread is readable in both themes and renders markdown; the installer lands on the chat; Ask sees the installed model; Ask and Convene wait on silence instead of stopping after a minute; a Stop button, with the stopped turn stored. Install: the one-line installers add PDF ingest and MCP. Security: `nvh webui` binds loopback; creating an account takes the key, an admin's token or the machine itself; `/v1/smart` runs only look-only tools; six routes take the key; no sudo write to `/etc/hosts`; the Debug Report is redacted; `kill_process` and `notify` no longer build command lines from text; users mode works again. `nvh costs` works. SECURITY.md and PRIVACY.md corrected against the code. The README carries three recordings made by `scripts/demo/`, which also checks the first-run path in a real browser |
+| 0.48 | unify | planned; target to be set by the owner. Persistence unification (the two transports and two persistence paths behind the chat become one, the 0.46 design's deferred scope; cards rehydrate on reload with it), which is also what lets **Ask, Convene and Poll carry the conversation**: today they send each message on its own. The `/query`, `/council` and `/wizard` redirects retire (O14, one release after the merge). A `/v1/responses` endpoint, a translation over the chat-completions handler, so Codex CLI (Responses API only since 0.152) can use nvHive and the `codex` launch target can be verified. Job-backed model installs. A key prompt and authenticated image loads for a keyed WebUI. `/agents` draws the profiles' `background` and `accent`. The rest of the 0.47.1 audit's open list is under Known follow-ups. The `LOCAL_MODEL_TIERS` qwen3.6 review stays an owner decision |
 
 ## Features
 
@@ -193,6 +194,101 @@ engine or CLI, not yet surfaced in the WebUI) · **open** (wanted, unscheduled)
   `POST /v1/voice/speak` is unused by the web (the browser reads aloud)
   and `edge-tts` stays an undeclared, opt-in subprocess; Piper is not in
   0.46.
+- **Left from the 0.47.1 audit.** Found by reading every promise against the
+  code and by recording the real UI; confirmed by a second reader; not fixed in
+  0.47.1. What a first-time user can meet:
+  Ask, Convene and Poll send only the latest prompt (`queryStream`,
+  `streamCouncil` and `compare` in `web/app/page.tsx`; `QueryRequest` has no
+  history field, and the one route that takes a conversation,
+  `POST /v1/conversations/{id}/query`, has no caller), so a follow-up question
+  outside the Wizard gets an unrelated answer (0.48).
+  A model install is the Models page's own streaming request with no job
+  behind it (`POST /v1/ollama/pull`): the download survives in-app
+  navigation, the progress bar does not, and a reload stops it (0.48).
+  On the tiers whose chat pick cannot see images (8 GB to 39 GB cards and
+  CPU-only boxes) an attached image gets an `ollama pull` hint, because the
+  installer pulls only the chat model; pulling the tier's vision pick too is a
+  download-size decision for the owner.
+  Nothing restarts the services after a reboot: the user runs `nvh services
+  start --open` (the installer says so now), and schedules do not run until
+  then. A user-level autostart is unscheduled.
+  Image generation needs `NVAPI_KEY` in the API's environment (a key saved on
+  Connections is stored as `NVIDIA_API_KEY` and is deliberately not read: O2)
+  or a local ComfyUI with a checkpoint nothing downloads; the hold-to-talk mic
+  needs the `voice` extra or a Groq key. Both are stated in the README.
+  The single-file release binaries are still built with `[serve,nvidia]`
+  (`.github/workflows/release.yml`), so PDF ingest and MCP are missing there;
+  adding them needs PyInstaller hidden-import flags that can only be tested at
+  tag time. `nvh update` reinstalls without extras, so an existing install
+  gets `rag` and `mcp` only by re-running the installer.
+  A keyed WebUI is incomplete: no key prompt (the key is read from a
+  `?hive_api_key=` URL parameter or session storage, `web/lib/api.ts`), the
+  council WebSocket and `/integrations` do not send it, and saved agent
+  avatars fall back to a monogram (`web/components/AgentAvatar.tsx` loads them
+  with a bare `<img>`).
+  The WebUI reaches the API only at `<page host>:8000`, never through its own
+  `/api` rewrite, so a browser on another machine sees "API offline" unless
+  both ports are forwarded (the SSH tunnel line in WEBUI.md).
+  Esc stops an answer in Wizard mode only (`GlobalModals.tsx` mounts
+  `KeyboardShortcuts` without `streaming`); a manual Stop in Convene leaves
+  the side panel reading LIVE; the command palette's model list does not
+  include installed models outside the catalog; a zero-priced catalog row
+  shows `$` instead of FREE in the picker (`web/lib/modelChoice.ts` keeps the
+  old rule); non-chat pages have no visible navigation below 900 px wide; the
+  chat home announces nothing to a screen reader when an answer arrives.
+  Hidden specialists (for example `gpu-triage`) have no avatar and show a
+  letter. The Wizard's context lists providers without their health, so it
+  can call an unreachable one "connected".
+  Security and correctness, none reachable from the Wizard chat:
+  users-mode roles and scopes are stored and not enforced (`require_scope`
+  reads `user._scopes`, which nothing sets; `nvh/auth/auth.py`
+  `get_user_by_token` drops the token's scopes).
+  In a terminal the agent loop's `auto` tools `open`, `open_terminal`,
+  `notify`, `http_request` and `get_env` run unasked, and `open`,
+  `open_terminal`, workflow `shell` steps (`nvh/core/workflows.py`) and
+  `POST /v1/sandbox/execute` do not pass through the deny lists
+  (`ToolRegistry._guard`); making the launchers confirm-class changes what
+  "open firefox" does in the REPL, so it is an owner call.
+  `nvh services start --open` calls `webbrowser.open` with no GUI-session
+  check, so over SSH it can start a console browser.
+  The Debug Report shows every account's home as `~`, so a path under
+  another account reads as the reporter's own (`web/lib/redact.ts`; the
+  fix is `~` for known homes and a masked folder name for the rest).
+  The README names its recordings and stills by relative path, so they
+  show on GitHub and not on the PyPI project page (true of the stills
+  before 0.47.1 as well); absolute URLs would pin every release page to
+  the images on `main`.
+  A hard link to a key file under another name is read by `read_file` and
+  `search_files` (the list is matched by name; comparing file identity
+  with the blocked names in the same folder would close the same-folder
+  case).
+  The Debug Report's masking misses the second secret of a run glued
+  together with no space (`KEY=value:other_label: secret`), and a cut
+  window that is one line with no break keeps its first fragment
+  (`web/lib/redact.ts`, `maskedTail` in the report route).
+  A provider pause (`ResourcePaused`, a `BaseException`) raised mid-stream
+  stores no turn and logs no spend for the iterations that finished
+  (`wizard_chat_stream`; true before 0.47.1 as well).
+  `find_files` and `disk_usage` take any folder, a UNC path included, from
+  the terminal agent and the Wizard (held to `~` over `/v1/smart` only).
+  The service registry and the installed launcher probe the WebUI on
+  loopback only, so a WebUI started with `--host <one interface>` reads as
+  down in `nvh services status`.
+  `/v1/smart` no longer lists by glob, searches file contents, fetches a
+  page or describes an image unasked (second review round); a caller that
+  relied on those gets the confirmation card and needs the Wizard chat or
+  the tool-execute route instead.
+  `nvh savings` and `nvh budget status` still count every `$0` row as local
+  (`repository.get_savings`); `nvh costs` does not, so the two disagree on a
+  ledger with free-tier cloud calls.
+  Reported by the audit's last pass and not yet re-checked by a second
+  reader: twelve documented `config.yaml` keys are read by nothing
+  (`degrade_on_limit` among them), the response cache never fills at the
+  default temperature, and the `budget_exceeded` webhook event is listed and
+  never fired.
+  The first-run path has no test that drives a browser in CI: `scripts/demo/
+  verify.js` does it against a live stack by hand. A CI job with a stub model
+  is the durable fix for the class of defect 0.47.1 was made of.
 - **Accepted dependency finding (0.46.0, re-accepted at 0.47.0).** `pip-audit`
   lists thirteen advisories against `filelock` 3.32.x (fixed in 4.2.1); it
   arrives through `litellm`, which pins `filelock<4.0`, and nvHive imports

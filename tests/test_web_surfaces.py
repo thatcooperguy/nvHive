@@ -62,7 +62,15 @@ def test_wizard_page_mounts_the_extracted_thread() -> None:
     `/wizard` is a one-release redirect that renames `?conversation=` to `?c=`."""
     page = _read("app/page.tsx")
     assert "import WizardThread from '@/components/chat/WizardThread';" in page
-    assert '<WizardThread key={activeConvId ?? \'new\'} conversationParam="c" />' in page
+    assert '<WizardThread key={wizardThread.key} conversationParam="c" />' in page
+    # The thread's key is its own state (web/lib/wizardThreadKey.ts): keyed on the
+    # active conversation id, the thread remounted the moment it created its
+    # conversation and the first answer a new user asked for vanished mid-stream.
+    assert "key={activeConvId" not in page
+    assert "useReducer(reduceThreadKey, initialThreadKey)" in page
+    assert "dispatchWizardThread({ type: 'adopt', id })" in page
+    helper = _read("lib/wizardThreadKey.ts")
+    assert "case 'adopt':" in helper and (WEB / "lib" / "wizardThreadKey.test.mjs").is_file()
     assert "useState<ChatMode>('wizard')" in page, "the Wizard is the default mode"
     stub = _read("app/wizard/page.tsx")
     assert "WizardThread" not in stub and "router.replace(" in stub and "params.set('c', id)" in stub
@@ -601,3 +609,262 @@ def test_auto_restart_message_clears_and_needs_two_failures() -> None:
     assert "apiHealthy === true && actionMessage?.startsWith(AUTO_RESTART_MESSAGE_PREFIX)" in console
     assert "AUTO_RESTART_CONFIRM_GAP_MS = 5_000" in console
     assert "!(await probeApiOnce())" in console, "a second failed probe must confirm before restart"
+
+
+# ───────────────────────────────────────────────────────────────────────────
+# The chat home: Stop in the Wizard, an idle timeout in Ask and Convene,
+# one-shot deep links, and installed models in Ask's picker
+# ───────────────────────────────────────────────────────────────────────────
+
+WEB_CHAT_HELPERS = ("chatStream", "modelChoice", "wizardDeepLink")
+
+
+@pytest.mark.parametrize("helper", WEB_CHAT_HELPERS)
+def test_web_chat_helper_is_pure_and_has_a_node_test(helper: str) -> None:
+    source = _read(f"lib/{helper}.ts")
+    test_file = WEB / "lib" / f"{helper}.test.mjs"
+    assert test_file.is_file(), test_file
+    assert f"from './{helper}.ts'" in test_file.read_text(encoding="utf-8")
+    assert "'use client'" not in source
+    assert "from 'react'" not in source and "from 'next" not in source
+    assert "from '@/" not in source, "the @/ alias is a Next resolution; Node has none"
+    assert not RUNTIME_IMPORT.search(source)
+
+
+def test_wizard_thread_has_a_stop_control_and_an_abort_is_never_an_error() -> None:
+    thread = _read("components/chat/WizardThread.tsx")
+    # While a turn streams the Send button is Stop; the dead "Asking..." label is gone.
+    assert "onClick={stopAnswer}" in thread and "Asking..." not in thread
+    stop = _block(thread, "const stopAnswer = useCallback(() => {", "\n  }, []);\n")
+    assert "stoppedRef.current = controller;" in stop and "controller.abort();" in stop
+    # Esc does the same, but not while a dialog is open.
+    assert "event.key !== 'Escape'" in thread
+    assert "if (modal !== 'none' || creatingAgent) return;" in thread
+    # The composer keeps the focus (and the keys) while a turn streams.
+    composer = _block(thread, "<textarea", "/>")
+    assert "disabled=" not in composer
+    # Leaving the thread ends the stream.
+    assert "useEffect(() => () => {\n    abortRef.current?.abort();\n  }, []);" in thread
+
+    send = thread[thread.index("const send = async (opts: SendOptions = {}) =>") :]
+    catch = _block(send, "} catch (err) {", "} finally {")
+    aborted, failed = catch.split("} else {")
+    assert "isStreamAbort(err, controller.signal)" in aborted, "the signal is asked, not only the error's name"
+    assert "stoppedRef.current === controller" in aborted and "withStoppedTurn(" in aborted
+    assert "role: 'system' as const" in aborted, "the stopped line is a muted system row, not a new Message field"
+    assert "setError(" not in aborted and "publishMascot({ type: 'error' })" not in aborted
+    assert "setError(" in failed
+
+    rules = _read("lib/chatStream.ts")
+    assert "export const WIZARD_STOPPED_NOTE = 'Stopped." in rules
+    assert "export function withStoppedTurn<" in rules and "export function isStreamAbort(" in rules
+
+
+def test_ask_and_convene_stop_on_silence_not_on_a_clock() -> None:
+    page = _read("app/page.tsx")
+    assert "60000" not in page, "the cut-off 60 s after an answer began is gone"
+    assert "const wait = idleWaitMs(last, Date.now());" in page
+    assert "timer = setTimeout(look, STREAM_IDLE_TIMEOUT_MS);" in page
+    idle = _block(page, "const handleIdleStop = useCallback(() => {", "}, [teardownStreams]);")
+    assert "teardownStreams();" in idle
+    assert "content: STREAM_IDLE_NOTE" in idle and "withIdleStop(prev, note)" in idle
+
+    # Every token and every council event restarts the clock.
+    submit = page[page.index("const handleSubmit = useCallback(async (") :]
+    assert re.search(r"\(chunk\) => \{\n\s+alive\(\);", submit), "a token restarts the clock"
+    for callback in (
+        "onStart", "onMemberStart", "onMemberChunk", "onMemberComplete",
+        "onMemberFailed", "onSynthesisStart", "onSynthesisChunk", "onSynthesisComplete",
+    ):
+        assert re.search(rf"{callback}: \([^)]*\) => \{{\n\s+alive\(\);", submit), callback
+    # Poll and a question with an image are one request each: nothing to watch.
+    assert page.count("streamActivityRef.current = null;") == 2
+
+    rules = _read("lib/chatStream.ts")
+    # 200 s: longer than the API's own 180 s stall limit for a local model, so the
+    # server's precise error wins over the page's generic note.
+    assert "export const STREAM_IDLE_TIMEOUT_MS = 200_000;" in rules
+    assert "nothing arrived for more than three minutes" in rules
+
+
+def test_wizard_deep_links_are_acted_on_once_and_leave_the_url() -> None:
+    thread = _read("components/chat/WizardThread.tsx")
+    consume = _block(thread, "function consumeDeepLinkParams(", "\n}\n")
+    assert "withoutDeepLinkParams(window.location.href, names)" in consume
+    assert "window.history.replaceState(null, '', next)" in consume
+    # The starter leaves the URL before the turn starts, so `send` stamps `?c=`
+    # onto a URL that no longer carries it.
+    fired = thread[thread.index("issueHandledRef.current = true;") :]
+    assert fired.index("consumeDeepLinkParams(WIZARD_STARTER_PARAMS);") < fired.index(
+        "void sendRef.current?.({ text: starter });"
+    )
+    assert "consumeDeepLinkParams(WIZARD_PROFILE_PARAMS)" in thread
+
+    rules = _read("lib/wizardDeepLink.ts")
+    assert "WIZARD_STARTER_PARAMS: readonly string[] = ['starter', 'issue'];" in rules
+    assert "WIZARD_PROFILE_PARAMS: readonly string[] = ['profile'];" in rules
+
+
+def test_ask_lists_installed_models_and_the_hero_counts_the_same_list() -> None:
+    page = _read("app/page.tsx")
+    assert "Promise.allSettled([getModels(), getStudioModels(), getInstalledModels()])" in page
+    assert "setModels(mergeModelOptions({" in page
+    assert "const selectedModel = selectedModelId(pickedModel, models, providerHealth);" in page
+    assert "setSelectedModel" not in page, "the default is derived; only the person's pick is state"
+    assert "const localModelCount = installedLocalCount(models);" in page
+    assert page.count("...modelRequest(models, turnModel)") == 2, (
+        "the stream and the image request both name the turn's model and, for a local one, its provider"
+    )
+    assert "model: selectedModel || undefined" not in page
+    assert "interface ModelOption" not in page, "the option shape lives in lib/modelChoice.ts"
+
+    # The Wizard's first-run line and Ask's picker skip embedding models by one rule.
+    empty = _read("components/chat/EmptyState.tsx")
+    assert "import { installedChatModels } from '@/lib/modelChoice';" in empty
+    assert "installedChatModels(models)[0]?.name ?? null" in empty
+    assert "/embed/i" not in empty
+
+    rules = _read("lib/modelChoice.ts")
+    for name in (
+        "mergeModelOptions", "defaultModelId", "selectedModelId", "modelRequest",
+        "installedLocalCount", "installedChatModels", "isEmbeddingModel",
+    ):
+        assert f"export function {name}" in rules, name
+
+
+# ───────────────────────────────────────────────────────────────────────────
+# The Wizard thread after the 0.47.1 review: code blocks readable in both
+# themes, ordered lists keep their numbers, and Esc, Stop, the sidebar and
+# the mascot when a streaming turn ends some other way than `done`
+# ───────────────────────────────────────────────────────────────────────────
+
+
+def _luminance(colour: str) -> float:
+    """WCAG relative luminance of a ``#rrggbb`` colour."""
+    channels = [int(colour[i : i + 2], 16) / 255 for i in (1, 3, 5)]
+    red, green, blue = (c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4 for c in channels)
+    return 0.2126 * red + 0.7152 * green + 0.0722 * blue
+
+
+def test_code_block_sets_its_own_text_colour_on_its_dark_surface() -> None:
+    message = _read("components/ChatMessage.tsx")
+    block = _block(message, "function CodeBlock(", "\n}\n")
+    pre = re.search(r'<pre className="([^"]*)"', block)
+    assert pre, "the code content is a <pre> with a literal className"
+    classes = pre.group(1).split()
+    surfaces = [c for c in classes if re.fullmatch(r"bg-\[#[0-9a-fA-F]{6}\]", c)]
+    inks = [c for c in classes if re.fullmatch(r"text-\[#[0-9a-fA-F]{6}\]", c)]
+    assert len(surfaces) == 1, classes
+    # Without a colour of its own the plain tokens (most of a shell command)
+    # take the bubble's, which in the light theme is near-black on near-black.
+    assert len(inks) == 1, "the <pre> names its text colour; it must not inherit the bubble's"
+    assert not any(c.startswith("dark:") for c in classes), "one dark surface in both themes, so one colour"
+    lighter, darker = sorted(
+        (_luminance(surfaces[0][len("bg-[") : -1]), _luminance(inks[0][len("text-[") : -1])), reverse=True
+    )
+    assert (lighter + 0.05) / (darker + 0.05) >= 7, "the code text clears WCAG AAA on its surface"
+
+
+def test_markdown_renderer_reads_its_line_rules_from_the_pure_helper() -> None:
+    message = _read("components/ChatMessage.tsx")
+    assert "import { markdownBlocks } from '@/lib/markdownBlocks';" in message
+    renderer = message[message.index("export function MarkdownContent(") : message.index("// ─── Conversation Export")]
+    assert "const blocks = markdownBlocks(content);" in renderer
+    # An ordered item shows the number its line was written with: counting the
+    # items of the run read 1. / 1. / 1. across blank lines and code blocks.
+    assert "orderedItems.push({ number: block.number, text: parseInline(block.text) });" in renderer
+    assert "{item.number}." in renderer and "{idx + 1}." not in renderer
+    # Where a fenced block starts and ends (an indented one too) is the helper's rule alone.
+    assert "startsWith('```')" not in message
+
+    rules = _read("lib/markdownBlocks.ts")
+    test_file = WEB / "lib" / "markdownBlocks.test.mjs"
+    assert test_file.is_file(), test_file
+    assert "from './markdownBlocks.ts'" in test_file.read_text(encoding="utf-8")
+    assert "'use client'" not in rules
+    assert "from 'react'" not in rules and "from 'next" not in rules and "from '@/" not in rules
+    assert not RUNTIME_IMPORT.search(rules)
+    assert "export function markdownBlocks(content: string): MarkdownBlock[] {" in rules
+    assert "{ kind: 'ordered'; number: string; text: string }" in rules
+
+
+def test_esc_stops_the_answer_only_when_nothing_else_on_the_page_wants_it() -> None:
+    thread = _read("components/chat/WizardThread.tsx")
+    listener = _block(thread, "const onKeyDown = (event: KeyboardEvent) => {", "\n    };\n")
+    shell = "if (modal !== 'none' || creatingAgent) return;"
+    page = "if (escBelongsElsewhere(event.target, composerRef.current, document)) return;"
+    assert shell in listener and page in listener
+    assert listener.index(shell) < listener.index(page) < listener.index("stopAnswer();")
+
+    rules = _read("lib/chatStream.ts")
+    assert "export function escBelongsElsewhere(" in rules
+    assert "export const ESC_FIELD_SELECTOR = 'input, textarea, select';" in rules
+    assert "export const OPEN_DIALOG_SELECTOR = '[role=\"dialog\"][aria-modal=\"true\"]';" in rules
+    # The debug report closes on Esc from a window listener and tells nobody:
+    # the rule finds it by these two attributes, so the dialog must keep them.
+    report = _read("components/DebugReportButton.tsx")
+    assert 'role="dialog"' in report and 'aria-modal="true"' in report
+
+
+def test_a_turn_that_ends_without_done_still_settles_the_mascot_and_the_sidebar() -> None:
+    thread = _read("components/chat/WizardThread.tsx")
+    send = thread[thread.index("const send = async (opts: SendOptions = {}) =>") :]
+
+    # The offline helper's answer and a specialist's refusal arrive as `error`,
+    # after the server stored the turn: the sidebar row is refreshed as on `done`.
+    error_case = _block(send, "case 'error': {", "\n          }\n")
+    assert "if (convId) announceConversationsChanged();" in error_case
+
+    catch = _block(send, "} catch (err) {", "} finally {")
+    aborted, _failed = catch.split("} else {")
+    assert "const stopped = stoppedRef.current === controller;" in aborted
+    stop_only = _block(aborted, "if (stopped) {", "\n        }\n")
+    every_abort = aborted[aborted.index(stop_only) + len(stop_only) :]
+    # Outside the Stop branch: an abort nobody pressed Stop for (leaving the
+    # thread) settles the mascot too, and the server stores that turn as well.
+    settle = "setMascotState(mascotStateAfterAbort(stopped, pendingConfirm.length));"
+    refresh = "if (convId) setTimeout(announceConversationsChanged, STOPPED_TURN_REFRESH_DELAY_MS);"
+    assert settle in every_abort and "setMascotState(" not in stop_only
+    assert refresh in every_abort
+    # Never at once: the server writes a stopped turn from a task of its own.
+    assert "announceConversationsChanged()" not in aborted
+
+    rules = _read("lib/chatStream.ts")
+    assert "export function mascotStateAfterAbort(" in rules
+    assert "export const STOPPED_TURN_REFRESH_DELAY_MS = 500;" in rules
+
+
+def test_stop_is_a_button_of_its_own_and_ignores_the_tail_of_a_double_click() -> None:
+    thread = _read("components/chat/WizardThread.tsx")
+    stop = _block(thread, '<button\n              key="stop"', "</button>")
+    assert "onClick={stopAnswer}" in stop
+    # The second click of a double-click on Send lands on Stop: dropped in the
+    # capture phase, before `onClick` runs.
+    assert "onClickCapture={dropRepeatClick}" in stop
+    guard = _block(thread, "function dropRepeatClick(event: React.MouseEvent): void {", "\n}\n")
+    assert "if (isRepeatClick(event.detail)) event.stopPropagation();" in guard
+    # Its press must not leave the focus on Stop either, where the next Space
+    # or Enter would end the answer: the press is refused its default.
+    assert "onMouseDown={refuseRepeatPress}" in stop
+    press = _block(thread, "function refuseRepeatPress(event: React.MouseEvent): void {", "\n}\n")
+    assert "if (isRepeatClick(event.detail)) event.preventDefault();" in press
+    # Keyed apart, so React mounts Stop as a new node and the focus a single
+    # click left on Send is not carried onto it.
+    send_button = _block(thread, '<button\n              key="send"', "</button>")
+    assert "onClick={() => void send()}" in send_button
+    # The mirror: Send is back under the pointer when a stop settles, so no
+    # click carried over from Stop (the second, third, fourth of someone
+    # clicking Stop again and again) may send the draft. Its press is refused
+    # the focus too: left on Send, the next Space or Enter would send it.
+    assert "onClickCapture={dropCarriedClick}" in send_button
+    assert "onMouseDown={refuseCarriedPress}" in send_button
+    carried_press = _block(thread, "function refuseCarriedPress(event: React.MouseEvent): void {", "\n}\n")
+    assert "if (isCarriedClick(event.detail)) event.preventDefault();" in carried_press
+    carried = _block(thread, "function dropCarriedClick(event: React.MouseEvent): void {", "\n}\n")
+    assert "if (isCarriedClick(event.detail)) event.stopPropagation();" in carried
+
+    rules = _read("lib/chatStream.ts")
+    # Only the click that directly follows the other button's: a third and
+    # later click of a run must still stop the answer.
+    assert "export function isRepeatClick(detail: number): boolean {\n  return detail === 2;\n}" in rules
+    assert "export function isCarriedClick(detail: number): boolean {\n  return detail > 1;\n}" in rules

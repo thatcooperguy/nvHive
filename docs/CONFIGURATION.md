@@ -411,7 +411,7 @@ persists in `state/nvhive.db`.
 | `cache/` | `NVH_CACHE` | `pip/`, `uv/`, `huggingface/`, `torch/`, `tmp/`, `catalog/`, `xdg/` (also exported as `PIP_CACHE_DIR`, `UV_CACHE_DIR`, `HF_HOME`, `HUGGINGFACE_HUB_CACHE`, `TORCH_HOME`, `TMPDIR`, `XDG_CACHE_HOME`); `huggingface/` is also where `nvh voice --download` puts the faster-whisper weights ([Voice](#voice-from-the-wizard-chat)) |
 | `logs/` | `NVH_LOGS` | `install.log`, `api-server.log`, `nvhive.log`, service logs |
 | `config/` | `NVH_CONFIG` (legacy alias `HIVE_CONFIG_HOME`, still honoured and still exported) | `config.yaml`, `.env`, `user.json`, `global_context.md`, `workflows/`, `mcp-servers.json` |
-| `state/` | `NVH_STATE` | `nvhive.db` (SQLite: conversations, routing outcomes, costs), `schedules.json` (`nvh-schedules/2`; beside it a transient `schedules.json.<pid>-<token>.tmp` while a save is in flight and, after a parse failure, a quarantined `schedules.json.corrupt-<timestamp>`), `scheduler.lock` (the schedule runner's heartbeat lock: a JSON file `{pid, started_at, heartbeat, poll_s, runner}` created exclusively by the API lifespan or `nvh schedule start`, rewritten every poll and stale only once its heartbeat is older than three polls — see [Schedule records](#schedule-records-nvh-schedules2)), `last_query.json` (`nvh status --routing`), `memory/` (holds only the pre-0.42 `memories.json` the legacy migration copies in once; `nvh rag import-legacy --memories` or the REPL turns it into `Wizard Memory` notes once, `Source: import`), `legacy-migration.json`, capability marker, browser profiles |
+| `state/` | `NVH_STATE` | `nvhive.db` (SQLite: conversations, routing outcomes, costs), `schedules.json` (`nvh-schedules/2`; beside it a transient `schedules.json.<pid>-<token>.tmp` while a save is in flight and, after a parse failure, a quarantined `schedules.json.corrupt-<timestamp>`), `scheduler.lock` (the schedule runner's heartbeat lock: a JSON file `{pid, started_at, heartbeat, poll_s, runner}` created exclusively by the API lifespan or `nvh schedule start`, rewritten every poll and stale only once its heartbeat is older than three polls — see [Schedule records](#schedule-records-nvh-schedules2)), `last_query.json` (`nvh status --routing`), `memory/` (holds only the pre-0.42 `memories.json` the legacy migration copies in once; `nvh rag import-legacy --memories` or the REPL turns it into `Wizard Memory` notes once, `Source: import`), `legacy-migration.json`, capability marker, browser profiles, and `webui-<port>.host` (one line: the address a running `nvh webui` answers on, written only when that is not `127.0.0.1` — `--host <interface>` or `NVH_WEBUI_HOST` — removed when that WebUI exits, and read by `nvh services` so status, stop, restart and start find it from another shell) |
 | `plugins/` | `NVH_PLUGINS` | drop-in `.py` plugins (`nvh plugins`) |
 | `runtimes/` | `NVH_RUNTIME_HOME` | micromamba and other runtime fallbacks |
 | `apps/` | `NVH_APPS_HOME` | rootless Firefox, Obsidian, AppImages |
@@ -647,6 +647,7 @@ generated from `WIZARD_META_KEYS`.
 | `cost_known` | LLM-answered turns only: whether `cost_usd` is a price (the catalog knows the model) or a placeholder the UI shows as "cost unknown". |
 | `latency_ms` | LLM-answered turns only: wall-clock milliseconds summed over the turn's completions. |
 | `streamed` | Streamed turns only: `true` when the streaming endpoint served the turn; absent otherwise. |
+| `stopped` | Streamed turns only: `true` when the client ended the stream before the turn finished (Stop in the WebUI, a closed tab); the stored text is what had streamed by then. Absent otherwise. |
 <!-- END GENERATED: wizard-meta -->
 
 ### Legacy homes (pre-0.44)
@@ -744,6 +745,7 @@ Storage overrides are in the table above. Everything else nvHive reads:
 | `NVH_OLLAMA_VERSION`, `NVH_OLLAMA_URL`, `NVH_OLLAMA_DOWNLOAD_BASE` | latest, unset, `https://ollama.com/download` | pin or redirect the rootless Ollama download |
 | `NVH_OLLAMA_BOOT_TIMEOUT`, `NVH_API_BOOT_TIMEOUT`, `NVH_WEBUI_BOOT_TIMEOUT` | `15`, `20`, `30` | health-gate windows for `nvh services start` ([MAINTAINERS.md](MAINTAINERS.md#service-order)) |
 | `NVH_BROWSER` | unset | browser command for `nvh webui`, e.g. `firefox --new-window {url}` |
+| `NVH_WEBUI_HOST` | `127.0.0.1` | bind address for `nvh webui` and for the WebUI step of `nvh services start`; `--host` on `nvh webui` wins. `0.0.0.0` exposes the WebUI, which proxies `/api/*` to the API: set `HIVE_API_KEY` first |
 | `NVH_FIREFOX_AUTO_INSTALL` | `1` | `0` disables the rootless Firefox fallback install |
 | `NVH_FIREFOX_PROFILE` | `$NVH_STATE/browser-profiles/desktop` | isolated Firefox profile directory |
 | `NVH_SANDBOX_REQUIRE_DOCKER` | unset | `1`/`true`/`yes`: refuse `run_code`/`shell` instead of falling back to an unisolated subprocess (`nvh do --sandbox` sets it). Applies to the CLI/agent tools and to the Wizard's `shell` card, whose plan then reads "refused — Docker is unavailable and isolation is required" and executes nothing. The Wizard's `run_code` ignores this variable because it always requires Docker ([Tools](#tools)) |
@@ -880,7 +882,10 @@ Since 0.46 `imagine` is confirm-class (it bills an image key): `nvh do` and
 the REPL's `/do` ask before it runs (an `Allow? [y/N]` prompt), while the
 agent loops that have no confirmation channel — a `mode: do` schedule under
 `nvh schedule start` and `/v1/smart` — answer `Tool requires approval:
-imagine` instead of generating (a pre-0.46 `do` schedule that drew a daily
+imagine` instead of generating; since 0.47.1 `/v1/smart` answers the same
+line, with the tool's confirmation card, for any detected action that
+changes the machine or starts a program (delete, kill, install, move,
+download, open, a terminal) instead of running it (a pre-0.46 `do` schedule that drew a daily
 image now records that line; move it to the Wizard's `generate_image`, whose
 card is the confirmation). Any confirm-class tool that has a planner now shows
 its dry run on the card as `plan`; the pinned arguments and the approval token

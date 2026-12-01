@@ -25,6 +25,7 @@ import {
   normalizeBudgetStatus,
   scheduleRunConflictFromMessage,
 } from './apiShapes.ts';
+import { sessionCostFromStatus } from './sessionCost.ts';
 
 // ─── budgetStatusQuery ───────────────────────────────────────────────────────
 
@@ -216,4 +217,51 @@ test('a non-JSON message is kept verbatim with no job id; the caller supplies th
   });
   // A JSON array or scalar is not a detail object.
   assert.equal(scheduleRunConflictFromMessage('[1,2]', 'abc').schedule_id, 'abc');
+});
+
+
+// ─── 0.47: `pairs` and a null `cost_known` reach the pill ────────────────────
+// lib/sessionCost.ts was tested against these fields while this parser dropped
+// them, so the real page showed "cloud ≥ $0.0000 · cost unknown" on every
+// fresh tab. These tests run the server's payload through both.
+
+const SESSION_047 = { since: 1_796_000_000_000, spend_usd: '0', by_provider: {}, unavailable: false };
+
+test('the 0.47 session fields survive the wire parser: pairs, and cost_known null', () => {
+  const idle = normalizeBudgetStatus({
+    ...LEGACY_PAYLOAD,
+    session: { ...SESSION_047, cost_known: null, local_only: true, pairs: 0 },
+  });
+  assert.equal(idle.session?.cost_known, null);
+  assert.equal(idle.session?.pairs, 0);
+  const ran = normalizeBudgetStatus({
+    ...LEGACY_PAYLOAD,
+    session: { ...SESSION_047, cost_known: true, local_only: true, pairs: 1, by_provider: { ollama: '0.000000' } },
+  });
+  assert.equal(ran.session?.cost_known, true);
+  assert.equal(ran.session?.pairs, 1);
+  // An older API sends no `pairs`: the key stays absent so the pill falls back to by_provider.
+  const older = normalizeBudgetStatus({ ...LEGACY_PAYLOAD, session: { ...SESSION_047, cost_known: true, local_only: true } });
+  assert.equal('pairs' in (older.session ?? {}), false);
+  // A non-number is not a count.
+  const junk = normalizeBudgetStatus({ ...LEGACY_PAYLOAD, session: { ...SESSION_047, cost_known: true, pairs: '3' } });
+  assert.equal('pairs' in (junk.session ?? {}), false);
+});
+
+test('server payload → parser → pill: a fresh tab is not "cost unknown", a local turn is "local only"', () => {
+  const pill = session => sessionCostFromStatus(normalizeBudgetStatus({ ...LEGACY_PAYLOAD, session }), 4_000).text;
+  // Nothing has run in this tab: the exact zero-rows payload of GET /v1/budget/status?since=.
+  assert.equal(pill({ ...SESSION_047, cost_known: null, local_only: true, pairs: 0 }), 'Session 0m 04s · cloud $0.0000');
+  // One answer from the local model.
+  assert.equal(
+    pill({ ...SESSION_047, cost_known: true, local_only: true, pairs: 1, by_provider: { ollama: '0.000000' } }),
+    'Session 0m 04s · local only',
+  );
+  // The only call failed locally: no successful-row group, but a counted pair.
+  assert.equal(pill({ ...SESSION_047, cost_known: true, local_only: true, pairs: 1 }), 'Session 0m 04s · local only');
+  // A cloud model nobody priced keeps the floor wording.
+  assert.equal(
+    pill({ ...SESSION_047, spend_usd: '0', cost_known: false, local_only: false, pairs: 1, by_provider: { groq: '0' } }),
+    'Session 0m 04s · cloud ≥ $0.0000 · cost unknown',
+  );
 });

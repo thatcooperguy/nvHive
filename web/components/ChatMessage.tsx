@@ -3,6 +3,7 @@
 import { useState, useCallback } from 'react';
 import { costPill, formatCardCost } from '@/lib/cost';
 import type { CostPillState } from '@/lib/cost';
+import { markdownBlocks } from '@/lib/markdownBlocks';
 import type { ChatMessage as ChatMessageType } from '@/lib/types';
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -221,8 +222,11 @@ function CodeBlock({ code, lang }: { code: string; lang: string }) {
           </button>
         </div>
       </div>
-      {/* Code content */}
-      <pre className="bg-[#0d0d0d] border border-[#262626] overflow-x-auto p-4 text-sm font-mono leading-relaxed">
+      {/* Code content. The block is dark in both themes, so it sets its own
+          text colour: plain tokens (most of a shell command) otherwise take
+          the colour of the bubble around them, which in the light theme is
+          near-black on this near-black. */}
+      <pre className="bg-[#0d0d0d] border border-[#262626] overflow-x-auto p-4 text-sm font-mono leading-relaxed text-[#e2e8f0]">
         {lines.map((line, idx) => (
           <div key={idx} className="flex">
             {showLineNumbers && (
@@ -238,12 +242,17 @@ function CodeBlock({ code, lang }: { code: string; lang: string }) {
   );
 }
 
-function MarkdownContent({ content, streaming }: MarkdownProps) {
-  const lines = content.split('\n');
+// Exported for the Wizard thread (components/chat/MessageBlock.tsx): one
+// renderer for every answer, whichever mode produced it.
+export function MarkdownContent({ content, streaming }: MarkdownProps) {
+  // Which block each line is — a list item and the number it shows, a fenced
+  // block and where it ends — is decided in lib/markdownBlocks.ts, where the
+  // rules are tested in Node. This turns the blocks into elements.
+  const blocks = markdownBlocks(content);
   const elements: React.ReactNode[] = [];
   let i = 0;
   let listItems: React.ReactNode[] = [];
-  let orderedItems: React.ReactNode[] = [];
+  let orderedItems: { number: string; text: React.ReactNode }[] = [];
 
   const flushList = () => {
     if (listItems.length > 0) {
@@ -264,8 +273,12 @@ function MarkdownContent({ content, streaming }: MarkdownProps) {
         <ol key={`ol-${i}`} className="space-y-1 my-2 pl-2">
           {orderedItems.map((item, idx) => (
             <li key={idx} className="flex items-start gap-2 text-sm text-[#404040] dark:text-[#d4d4d4]">
-              <span className="text-[#76B900] font-mono text-xs mt-0.5 flex-shrink-0 w-4">{idx + 1}.</span>
-              <span>{item}</span>
+              {/* The number the line was written with, never the item's place
+                  in this run: a blank line or a code block between two steps
+                  ends the run, and counting it read 1. / 1. / 1. A minimum
+                  width, so a longer number moves the text along. */}
+              <span className="text-[#76B900] font-mono text-xs mt-0.5 flex-shrink-0 min-w-[1rem]">{item.number}.</span>
+              <span>{item.text}</span>
             </li>
           ))}
         </ol>
@@ -274,50 +287,43 @@ function MarkdownContent({ content, streaming }: MarkdownProps) {
     }
   };
 
-  while (i < lines.length) {
-    const line = lines[i];
+  while (i < blocks.length) {
+    const block = blocks[i];
 
     // Fenced code block
-    if (line.startsWith('```')) {
+    if (block.kind === 'code') {
       flushList();
-      const lang = line.slice(3).trim();
-      const codeLines: string[] = [];
-      i++;
-      while (i < lines.length && !lines[i].startsWith('```')) {
-        codeLines.push(lines[i]);
-        i++;
-      }
-      elements.push(<CodeBlock key={`code-${i}`} code={codeLines.join('\n')} lang={lang} />);
+      elements.push(<CodeBlock key={`code-${i}`} code={block.code} lang={block.lang} />);
       i++;
       continue;
     }
 
     // Headings
-    if (line.startsWith('### ')) {
+    if (block.kind === 'heading' && block.level === 3) {
       flushList();
       elements.push(
         <h3 key={i} className="text-base font-bold text-[#0a0a0a] mt-4 mb-1 dark:text-[#fafafa]">
-          {parseInline(line.slice(4))}
+          {parseInline(block.text)}
         </h3>
       );
       i++;
       continue;
     }
-    if (line.startsWith('## ')) {
+    if (block.kind === 'heading' && block.level === 2) {
       flushList();
       elements.push(
         <h2 key={i} className="text-lg font-bold text-[#0a0a0a] mt-4 mb-2 dark:text-[#fafafa]">
-          {parseInline(line.slice(3))}
+          {parseInline(block.text)}
         </h2>
       );
       i++;
       continue;
     }
-    if (line.startsWith('# ')) {
+    if (block.kind === 'heading') {
       flushList();
       elements.push(
         <h1 key={i} className="text-xl font-bold text-[#0a0a0a] mt-4 mb-2 dark:text-[#fafafa]">
-          {parseInline(line.slice(2))}
+          {parseInline(block.text)}
         </h1>
       );
       i++;
@@ -325,24 +331,23 @@ function MarkdownContent({ content, streaming }: MarkdownProps) {
     }
 
     // Unordered list
-    if (line.match(/^[-*] /)) {
+    if (block.kind === 'bullet') {
       if (orderedItems.length > 0) flushList();
-      listItems.push(parseInline(line.slice(2)));
+      listItems.push(parseInline(block.text));
       i++;
       continue;
     }
 
     // Ordered list
-    const orderedMatch = line.match(/^\d+\. (.*)/);
-    if (orderedMatch) {
+    if (block.kind === 'ordered') {
       if (listItems.length > 0) flushList();
-      orderedItems.push(parseInline(orderedMatch[1]));
+      orderedItems.push({ number: block.number, text: parseInline(block.text) });
       i++;
       continue;
     }
 
     // Horizontal rule
-    if (line.match(/^[-*]{3,}$/)) {
+    if (block.kind === 'rule') {
       flushList();
       elements.push(<hr key={i} className="border-[#e5e5e5] my-3 dark:border-[#262626]" />);
       i++;
@@ -353,7 +358,7 @@ function MarkdownContent({ content, streaming }: MarkdownProps) {
     flushList();
 
     // Empty line
-    if (line.trim() === '') {
+    if (block.kind === 'blank') {
       elements.push(<div key={i} className="h-2" />);
       i++;
       continue;
@@ -361,8 +366,8 @@ function MarkdownContent({ content, streaming }: MarkdownProps) {
 
     // Normal paragraph line
     elements.push(
-      <p key={i} className="text-sm text-[#262626] leading-relaxed">
-        {parseInline(line)}
+      <p key={i} className="text-sm text-[#262626] leading-relaxed dark:text-[#e5e5e5]">
+        {parseInline(block.text)}
       </p>
     );
     i++;
@@ -492,7 +497,9 @@ export default function ChatMessage({ message }: ChatMessageProps) {
     return (
       <div className="flex justify-end px-4 py-2 group">
         <div className="max-w-[75%]">
-          <div className="bg-[#f3f9e5] border border-[#76B900]/40 px-4 py-3 text-sm text-[#0a0a0a] font-mono whitespace-pre-wrap leading-relaxed dark:text-[#fafafa]">
+          {/* chat-user-bubble (globals.css) carries both themes: the old light
+              literal stayed pale in dark theme and the light text vanished on it. */}
+          <div className="chat-user-bubble px-4 py-3 text-sm font-mono whitespace-pre-wrap leading-relaxed">
             {message.content}
           </div>
           <div className="flex justify-end mt-1">

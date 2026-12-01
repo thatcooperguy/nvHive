@@ -75,6 +75,7 @@ import copy
 import glob as globmod
 import hmac
 import inspect
+import itertools
 import json
 import logging
 import os
@@ -1038,7 +1039,15 @@ class ToolRegistry:
             path = str(arguments.get("path", "") or "")
             if tool.name == "read_file":
                 _guardrails.check_file_read(path)
-                _guardrails.check_path(self._resolve_path(path), workspace)
+                resolved = self._resolve_path(path)
+                # First, because it turns a path the OS cannot resolve (a stream
+                # name on a file, a NUL, an over-long path) into a refusal;
+                # ``realpath`` below would raise on the same input.
+                _guardrails.check_path(resolved, workspace)
+                # The name the OS opens, not only the one that was typed: on
+                # Windows ``.env.``, ``.env::$DATA`` and the 8.3 short name all
+                # open ``.env``, and anywhere a link can carry another name.
+                _guardrails.check_file_read(os.path.realpath(resolved))
             else:
                 _guardrails.check_path(self._resolve_path(path), workspace)
                 _guardrails.check_write_size(str(arguments.get("content", "") or ""), path)
@@ -1050,6 +1059,27 @@ class ToolRegistry:
         if not resolved.startswith(os.path.normpath(self.workspace)):
             raise PermissionError(f"Path traversal blocked: {path}")
         return resolved
+
+    def _workspace_filter(self) -> Callable[[str], bool]:
+        """A test for "this path, with links followed, is the workspace or under it".
+
+        For what a glob matched: ``_resolve_path`` holds the directory a tool
+        starts from, and a pattern such as ``../../.ssh/*`` walks out of it.
+        The workspace is resolved once here, not once per match: on a large
+        tree that was half the cost of the check.
+        """
+        root = os.path.realpath(self.workspace)
+        prefix = root.rstrip(os.sep) + os.sep
+
+        def inside(path: str) -> bool:
+            real = os.path.realpath(path)
+            return real == root or real.startswith(prefix)
+
+        return inside
+
+    def _inside_workspace(self, path: str) -> bool:
+        """Whether ``path``, with links followed, is the workspace or under it."""
+        return self._workspace_filter()(path)
 
 
 # ────────────────────────────────────────────────────────────────────────────
@@ -1392,22 +1422,48 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
             f.write(content)
         return f"Written {len(content)} chars to {path}"
 
+    def _readable_by_search(path: str) -> bool:
+        if not os.path.isfile(path):
+            return False
+        try:
+            _guardrails.check_file_read(path)
+            # And under the name the OS opens (``.env.``, a short name, a link).
+            _guardrails.check_file_read(os.path.realpath(path))
+        except _guardrails.GuardrailError:
+            return False
+        return True
+
     async def list_files(pattern: str = "*", directory: str = ".") -> str:
         """List files matching a glob pattern."""
         full_dir = registry._resolve_path(directory)
-        matches = globmod.glob(os.path.join(full_dir, pattern), recursive=True)
-        # Limit results
+        # The directory is held to the workspace; so is what the pattern
+        # matched. Lazily, and only as far as the cap: checking every match
+        # of ``**`` in a large tree took tens of seconds on the event loop.
+        # The pattern too, before anything is walked: an absolute or UNC
+        # pattern replaces the directory in the join, and the walk itself is
+        # the harm (on Windows a UNC path signs the server in to that host).
+        registry._resolve_path(os.path.join(directory, pattern))
+        inside = registry._workspace_filter()
+        found = globmod.iglob(os.path.join(full_dir, pattern), recursive=True)
+        matches = list(itertools.islice((m for m in found if inside(m)), 101))
+        lines = [os.path.relpath(m, registry.workspace) for m in matches[:100]]
         if len(matches) > 100:
-            matches = matches[:100]
-            matches.append(f"... ({len(matches)} total, showing first 100)")
-        return "\n".join(os.path.relpath(m, registry.workspace) for m in matches)
+            lines.append("... (more than 100 matches, showing the first 100)")
+        return "\n".join(lines)
 
     async def search_files(query: str, pattern: str = "*.py", directory: str = ".") -> str:
         """Search file contents for a string."""
         full_dir = registry._resolve_path(directory)
         results = []
-        files = globmod.glob(os.path.join(full_dir, "**", pattern), recursive=True)
-        for fpath in files[:50]:  # limit files searched
+        # Held to the workspace like ``read_file``, and to the same list of
+        # key files: this tool reads contents, so it gets that tool's guard.
+        # As in list_files, and without the ``**``: it also matches no directory
+        # at all, and ``**/..`` cancels out when the path is normalised.
+        registry._resolve_path(os.path.join(directory, pattern))
+        inside = registry._workspace_filter()
+        found = globmod.iglob(os.path.join(full_dir, "**", pattern), recursive=True)
+        files = itertools.islice((f for f in found if _readable_by_search(f) and inside(f)), 50)
+        for fpath in files:  # at most 50 files searched
             try:
                 with open(fpath) as f:
                     for i, line in enumerate(f, 1):

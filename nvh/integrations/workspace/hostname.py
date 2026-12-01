@@ -1,13 +1,17 @@
 """Local hostname setup for nvHive.
 
-Adds 'nvhive' as a local hostname alias so users can type
+'nvhive' as a local hostname alias lets users type
 http://nvhive:3000 for the WebUI and http://nvhive:8000 for the API
 instead of http://localhost.
 
-Works in three tiers:
-1. Full access: modifies /etc/hosts (requires sudo)
-2. Sandbox/no-root: skips /etc/hosts, uses localhost with friendly aliases
-3. Always works: localhost:PORT is the universal fallback
+nvHive never writes /etc/hosts and never runs sudo from here. Adding the
+alias is a root write, and privileged actions happen only behind an explicit
+approval; this module is called on every `nvh webui` start, where there is
+none. Three outcomes:
+1. Alias already present: the nvhive URLs are used
+2. Sandbox/container: skipped, localhost URLs
+3. Otherwise: the one command that adds the alias is handed back for the
+   user to run themselves; localhost:PORT works without it
 
 Does NOT touch port 80 — avoids conflicts with existing services.
 """
@@ -15,7 +19,6 @@ Does NOT touch port 80 — avoids conflicts with existing services.
 from __future__ import annotations
 
 import os
-import subprocess
 import sys
 from pathlib import Path
 
@@ -27,8 +30,10 @@ API_PORT = 8000
 
 def is_sandbox() -> bool:
     """Detect if running in a sandboxed/restricted environment."""
+    # Environment and container markers only. "Cannot write /etc/hosts and no
+    # passwordless sudo" used to count too, which probed sudo on every start;
+    # that describes any ordinary account, and nothing here runs sudo now.
     indicators = [
-        not os.access("/etc/hosts", os.W_OK) and not _has_sudo(),
         os.environ.get("SANDBOX", ""),
         os.environ.get("FLATPAK_ID", ""),
         os.environ.get("SNAP", ""),
@@ -38,35 +43,36 @@ def is_sandbox() -> bool:
     return any(indicators)
 
 
-def _has_sudo() -> bool:
-    """Check if sudo is available without a password."""
-    try:
-        result = subprocess.run(
-            ["sudo", "-n", "true"],
-            capture_output=True, timeout=3,
-        )
-        return result.returncode == 0
-    except Exception:
-        return False
+def _hosts_file() -> Path:
+    """Where this platform keeps its hosts file."""
+    if sys.platform == "win32":
+        return Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "drivers" / "etc" / "hosts"
+    return Path("/etc/hosts")
 
 
 def is_hostname_configured() -> bool:
-    """Check if 'nvhive' hostname resolves to localhost."""
-    # First check /etc/hosts
-    hosts_file = Path("/etc/hosts")
-    try:
-        if hosts_file.exists() and HOSTNAME in hosts_file.read_text():
-            return True
-    except PermissionError:
-        pass
+    """True when the hosts file maps 'nvhive' to 127.0.0.1 and to nothing else.
 
-    # Also try DNS resolution (works even without /etc/hosts access)
+    `nvh webui` prints and opens http://nvhive:<port> on the strength of this,
+    and the WebUI answers on 127.0.0.1 only. A file that merely mentions the
+    name does not count: `127.0.1.1 nvhive` (a Debian or Ubuntu machine that
+    is itself called nvhive), a container address, an `::1` entry or a
+    commented-out line would all give a URL that is refused. A second address
+    for the name is refused too, because a resolver may hand out either.
+    """
+    # The hosts file only, never the resolver: a lookup of a bare name can go
+    # out to the network and stall, and this runs on every `nvh webui` start.
     try:
-        import socket
-        addr = socket.gethostbyname(HOSTNAME)
-        return addr in ("127.0.0.1", "::1")
-    except Exception:
+        text = _hosts_file().read_text(encoding="utf-8-sig", errors="replace")
+    except OSError:
         return False
+    addresses = []
+    for line in text.splitlines():
+        # "<address> <name> [alias ...]  # comment"; names are case-insensitive.
+        fields = line.split("#", 1)[0].split()
+        if HOSTNAME in (name.lower() for name in fields[1:]):
+            addresses.append(fields[0])
+    return bool(addresses) and all(address == "127.0.0.1" for address in addresses)
 
 
 def get_access_urls() -> dict[str, str]:
@@ -87,10 +93,11 @@ def get_access_urls() -> dict[str, str]:
 
 
 def add_hostname() -> tuple[bool, str]:
-    """Add 'nvhive' to /etc/hosts pointing to 127.0.0.1.
+    """Report how to reach nvHive by name; never edits /etc/hosts itself.
 
-    In sandbox/no-root environments, returns localhost guidance
-    instead of failing.
+    True when the alias already resolves or a sandbox makes it moot
+    (localhost guidance). False when the alias is missing: the message
+    carries the one command the user can run to add it.
 
     Returns (success, message).
     """
@@ -119,23 +126,9 @@ def add_hostname() -> tuple[bool, str]:
             f"Or just use http://localhost:{WEBUI_PORT}"
         )
 
-    # Linux/macOS: try sudo, fall back gracefully
-    try:
-        result = subprocess.run(
-            ["sudo", "-n", "sh", "-c",
-             f'echo "{HOSTS_ENTRY}" >> /etc/hosts'],
-            capture_output=True, text=True, timeout=5,
-        )
-        if result.returncode == 0:
-            return True, (
-                f"Added '{HOSTNAME}' to /etc/hosts\n"
-                f"  WebUI: http://{HOSTNAME}:{WEBUI_PORT}\n"
-                f"  API:   http://{HOSTNAME}:{API_PORT}"
-            )
-    except Exception:
-        pass
-
-    # sudo not available or needs password — provide both options
+    # Linux/macOS: hand the command to the user. This used to run it through
+    # `sudo -n` whenever passwordless sudo existed, a root write nobody had
+    # approved; now the user decides, and localhost works either way.
     return False, (
         f"Optional: enable http://{HOSTNAME} (requires sudo):\n"
         f'  sudo sh -c \'echo "{HOSTS_ENTRY}" >> /etc/hosts\'\n'

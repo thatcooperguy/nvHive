@@ -56,3 +56,9 @@ docs/screenshots/layout-review/
 .venv-sec/
 .venv/
 venv/
+
+# scripts/demo: the local Playwright install and what a recording leaves behind
+scripts/demo/node_modules/
+scripts/demo/package-lock.json
+scripts/demo/raw/
+scripts/demo/out/

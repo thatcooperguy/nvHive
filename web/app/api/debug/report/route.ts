@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { nvhHome, nvhLogsDir, resolveNvhBinary } from '@/lib/nvh-bridge';
+import { redactDeep, redactText } from '@/lib/redact';
 
 /**
  * One-shot "tell me everything you can find out" diagnostic aggregator.
@@ -26,6 +27,11 @@ import { nvhHome, nvhLogsDir, resolveNvhBinary } from '@/lib/nvh-bridge';
  *
  * All capture steps run in parallel; total wall time is bounded by the
  * slowest probe (status --deep at 15s).
+ *
+ * Redaction: the report is pasted into issues, so every string in the
+ * response goes through lib/redact.ts on the way out. API keys, tokens and
+ * passwords become `[redacted]` and the home directory becomes `~` (so the
+ * account name is not in any path); the rest is returned as captured.
  */
 
 export const runtime = 'nodejs';
@@ -218,8 +224,8 @@ async function runDoctor(): Promise<DoctorResult> {
         binary: nvhBin,
         exitCode: 0,
         report: null,
-        stdout: stdout.slice(-4000),
-        stderr: stderr.slice(-1000),
+        stdout: maskedTail(stdout, 4000),
+        stderr: maskedTail(stderr, 1000),
         elapsedMs: Date.now() - t0,
       };
     }
@@ -230,7 +236,7 @@ async function runDoctor(): Promise<DoctorResult> {
       exitCode: 0,
       report: parsed,
       stdout: '',
-      stderr: stderr.slice(-1000),
+      stderr: maskedTail(stderr, 1000),
       elapsedMs: Date.now() - t0,
     };
   } catch (err) {
@@ -255,7 +261,7 @@ async function runDoctor(): Promise<DoctorResult> {
           exitCode: typeof e.code === 'number' ? e.code : null,
           report: parsed,
           stdout: '',
-          stderr: (e.stderr || '').slice(-1000),
+          stderr: maskedTail(e.stderr || '', 1000),
           elapsedMs: Date.now() - t0,
         };
       } catch {
@@ -268,8 +274,8 @@ async function runDoctor(): Promise<DoctorResult> {
       binary: nvhBin,
       exitCode: typeof e.code === 'number' ? e.code : null,
       report: null,
-      stdout: (e.stdout || '').slice(-2000),
-      stderr: (e.stderr || e.message || '').slice(-2000),
+      stdout: maskedTail(e.stdout || '', 2000),
+      stderr: maskedTail(e.stderr || e.message || '', 2000),
       elapsedMs: Date.now() - t0,
     };
   }
@@ -379,9 +385,10 @@ export async function GET() {
     ...LOG_FILES.map(({ source, filename }) => tailLog(source, filename, 30)),
   ]);
 
+  // The hints are matched on the raw lines; only what leaves the server is masked.
   const diagnostics = diagnose(apiProbe, ollamaProbe, logs);
 
-  return NextResponse.json({
+  const report = {
     generatedAt: new Date().toISOString(),
     env: {
       nvhHome: nvhHome(),
@@ -397,5 +404,43 @@ export async function GET() {
     logs,
     doctor,
     diagnostics,
-  });
+  };
+
+  // One pass over the whole payload, so a field added later is masked too:
+  // log lines, command output, paths and env values alike.
+  return NextResponse.json(redactDeep(report, { homeDirs: knownHomeDirs() }));
+}
+
+/**
+ * The last `keep` characters of a command's output, masked before the cut.
+ *
+ * Cutting first left a tail that could begin inside a home path or a key
+ * (`sers\alice\.nvh\...`, `k-<the rest of the key>`): a fragment no rule
+ * in lib/redact.ts recognises, so the account name or the key body stayed
+ * in the report. The masking runs over a window of LOG_TAIL_CAP_BYTES and
+ * the cut comes after it. The window is itself a cut, so its partial first
+ * line goes first, as `tailLog` does for log files: masking can shrink the
+ * window below `keep` (colour codes, one long masked value), and the last
+ * slice then removes nothing.
+ */
+function maskedTail(text: string, keep: number): string {
+  let window = text.slice(-LOG_TAIL_CAP_BYTES);
+  if (window.length < text.length) {
+    // Only when something follows it: a window that is one long line keeps
+    // that line, with or without its line ending, instead of going empty.
+    const rest = window.slice(window.indexOf('\n') + 1);
+    if (rest.trim()) window = rest;
+  }
+  return redactText(window, { homeDirs: knownHomeDirs() }).slice(-keep);
+}
+
+/** The home directories this process can name, for lib/redact.ts to show as `~`. */
+function knownHomeDirs(): (string | undefined)[] {
+  let home: string | undefined;
+  try {
+    home = os.homedir();
+  } catch {
+    /* no passwd entry and no HOME: the path-shape rules still apply */
+  }
+  return [home, process.env.HOME, process.env.USERPROFILE];
 }

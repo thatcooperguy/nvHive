@@ -127,7 +127,8 @@ minute for PyPI.
    `TRADEMARKS.md` and the trusted-publisher settings all point at
    `thatcooperguy/nvHive` and the `nvhive` package.
 8. If `nvh/api/server.py::ALLOWED_ORIGINS` changed, `http://nvhive`,
-   `http://localhost:3000` and port 80 are still present.
+   `http://localhost:3000`, `http://127.0.0.1:3000` (what `nvh webui` opens since
+   0.47.1) and port 80 are still present.
 9. The readiness rule below: do not call a release production-ready unless
    the target-VM checklist passed.
 
@@ -165,7 +166,7 @@ and `tests/test_release_hardening.py`. Change one, change all three.
 [3] WebUI   :3000    needs the API          gate: TCP LISTEN on the port
 [4] Smoke test       needs the whole stack  gate: POST /v1/wizard/chat returns a non-empty answer
                                                   mode "llm" = healthy · "deterministic*" = degraded
-      → browser opens http://localhost:3000/setup
+      → browser opens http://127.0.0.1:3000 (the chat home; setup lives at /setup)
 ```
 
 | Step | Default port | Health signal | Timeout knob |

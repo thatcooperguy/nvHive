@@ -1101,3 +1101,526 @@ async def test_unattended_records_redact_secrets_and_only_whitelisted_tools(monk
     assert key not in json.dumps(done["tool_calls"], default=str)
     assert "approval_token" not in json.dumps(done, default=str)
     assert "ask_user" not in json.dumps([e for e in events if e["type"] == "confirm_required"])
+
+
+# ───────────────────────────────────────────────────────────────────────────
+# A turn the client stops is stored (0.47.1)
+# ───────────────────────────────────────────────────────────────────────────
+# The WebUI's Stop button (and a closed tab) end the stream from the client
+# side. Nothing of such a turn used to be written: after a reload the question
+# was gone, and a stopped first turn left an untitled thread with no messages.
+
+
+async def _stopped_writes_done() -> None:
+    """Wait for the background writes ``_persist_stopped_turn`` handed to the loop."""
+    import asyncio
+
+    from nvh.integrations.wizard import chat as chat_mod
+
+    while chat_mod._STOPPED_TURN_WRITES:
+        await asyncio.gather(*list(chat_mod._STOPPED_TURN_WRITES))
+
+
+def _stalling_engine(first: list[str]) -> MagicMock:
+    """An engine whose stream yields ``first`` and then never finishes."""
+    import asyncio
+
+    async def _gen():
+        for text in first:
+            yield MagicMock(delta=text)
+        await asyncio.sleep(3600)
+
+    engine = _fake_engine([[]])
+    engine.registry.get.return_value.stream = MagicMock(side_effect=lambda **kw: _gen())
+    return engine
+
+
+def _stored_pair(add_message: AsyncMock) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    import re
+
+    assert add_message.await_count == 2, add_message.await_args_list
+    user, asst = (c.kwargs for c in add_message.await_args_list)
+    m = re.search(r"\n\n<!-- wizard-meta: (\{.*\}) -->$", asst["content"], re.DOTALL)
+    assert m, asst["content"]
+    return user, asst, json.loads(m.group(1))
+
+
+@pytest.mark.asyncio
+async def test_a_stream_closed_mid_answer_stores_the_question_and_what_had_streamed(monkeypatch) -> None:
+    from nvh.integrations.wizard import chat as chat_mod
+
+    add_message = AsyncMock()
+    monkeypatch.setattr("nvh.storage.repository.add_message", add_message, raising=False)
+    engine = _fake_engine([["Hello ", "there, ", "this goes on"]])
+    with (
+        patch("nvh.api.server.get_engine", return_value=engine),
+        patch("nvh.integrations.wizard.context.wizard_context", return_value=_EMPTY_SNAPSHOT),
+    ):
+        stream = chat_mod.wizard_chat_stream("what can I run?", conversation_id="conv-stop")
+        async for event in stream:
+            if event["type"] == "token":
+                break
+        await stream.aclose()  # what the response does when the client goes away
+        await _stopped_writes_done()
+
+    user, asst, meta = _stored_pair(add_message)
+    assert user["role"] == "user" and user["content"] == "what can I run?"
+    assert asst["role"] == "assistant" and asst["content"].startswith("Hello")
+    assert meta["stopped"] is True and meta["streamed"] is True and meta["tool_calls"] == []
+    assert set(meta) <= {key for key, _ in chat_mod.WIZARD_META_KEYS}
+    # These chunks name no model, so the row carries the routed one (the served
+    # name is test_a_stopped_turn_names_the_model_that_was_answering).
+    assert asst["model"] == "ollama/gemma3:4b" and asst["provider"] == "ollama"
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_request_task_stores_the_turn_too(monkeypatch) -> None:
+    """Starlette cancels the request task on a disconnect: ``CancelledError``
+    arrives inside the provider's read, not as ``GeneratorExit`` at a yield."""
+    import asyncio
+
+    from nvh.integrations.wizard import chat as chat_mod
+
+    add_message = AsyncMock()
+    monkeypatch.setattr("nvh.storage.repository.add_message", add_message, raising=False)
+    engine = _stalling_engine(["Partial answer "])
+    seen: list[dict[str, Any]] = []
+
+    async def consume() -> None:
+        async for event in chat_mod.wizard_chat_stream("go on", conversation_id="conv-cancel"):
+            seen.append(event)
+
+    with (
+        patch("nvh.api.server.get_engine", return_value=engine),
+        patch("nvh.integrations.wizard.context.wizard_context", return_value=_EMPTY_SNAPSHOT),
+    ):
+        task = asyncio.ensure_future(consume())
+        for _ in range(200):
+            if any(e["type"] == "token" for e in seen):
+                break
+            await asyncio.sleep(0.01)
+        assert any(e["type"] == "token" for e in seen), seen
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await _stopped_writes_done()
+
+    _user, asst, meta = _stored_pair(add_message)
+    assert asst["content"].startswith("Partial answer")
+    assert meta["stopped"] is True
+
+
+@pytest.mark.asyncio
+async def test_a_turn_stopped_before_any_text_stores_the_question_with_a_plain_line(monkeypatch) -> None:
+    import asyncio
+
+    from nvh.integrations.wizard import chat as chat_mod
+
+    add_message = AsyncMock()
+    monkeypatch.setattr("nvh.storage.repository.add_message", add_message, raising=False)
+    engine = _stalling_engine([])
+    seen: list[dict[str, Any]] = []
+
+    async def consume() -> None:
+        async for event in chat_mod.wizard_chat_stream("hello?", conversation_id="conv-early"):
+            seen.append(event)
+
+    with (
+        patch("nvh.api.server.get_engine", return_value=engine),
+        patch("nvh.integrations.wizard.context.wizard_context", return_value=_EMPTY_SNAPSHOT),
+    ):
+        task = asyncio.ensure_future(consume())
+        for _ in range(200):
+            if any(e["type"] == "iteration" for e in seen):
+                break
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0.02)  # now inside the provider's first read
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await _stopped_writes_done()
+
+    user, asst, meta = _stored_pair(add_message)
+    assert user["content"] == "hello?"
+    assert asst["content"].startswith(chat_mod.WIZARD_STOPPED_EMPTY_TEXT)
+    assert meta["stopped"] is True
+
+
+@pytest.mark.asyncio
+async def test_a_finished_turn_is_stored_once_even_when_the_stream_is_closed_at_done(monkeypatch) -> None:
+    from nvh.integrations.wizard import chat as chat_mod
+
+    add_message = AsyncMock()
+    monkeypatch.setattr("nvh.storage.repository.add_message", add_message, raising=False)
+    engine = _fake_engine([["All done."]])
+    with (
+        patch("nvh.api.server.get_engine", return_value=engine),
+        patch("nvh.integrations.wizard.context.wizard_context", return_value=_EMPTY_SNAPSHOT),
+    ):
+        stream = chat_mod.wizard_chat_stream("hi", conversation_id="conv-done")
+        async for event in stream:
+            if event["type"] == "done":
+                break
+        await stream.aclose()
+        await _stopped_writes_done()
+
+    _user, _asst, meta = _stored_pair(add_message)  # one pair, not two
+    assert "stopped" not in meta
+
+
+@pytest.mark.asyncio
+async def test_a_stopped_turn_without_a_conversation_writes_nothing(monkeypatch) -> None:
+    from nvh.integrations.wizard import chat as chat_mod
+
+    add_message = AsyncMock()
+    monkeypatch.setattr("nvh.storage.repository.add_message", add_message, raising=False)
+    engine = _fake_engine([["Hello ", "there"]])
+    with (
+        patch("nvh.api.server.get_engine", return_value=engine),
+        patch("nvh.integrations.wizard.context.wizard_context", return_value=_EMPTY_SNAPSHOT),
+    ):
+        stream = chat_mod.wizard_chat_stream("hi")
+        async for event in stream:
+            if event["type"] == "token":
+                break
+        await stream.aclose()
+        await _stopped_writes_done()
+
+    assert add_message.await_count == 0
+    assert not chat_mod._STOPPED_TURN_WRITES
+
+
+# ── review round: the edges of a stopped turn ───────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_a_stop_while_the_turn_is_still_being_prepared_stores_the_question(monkeypatch) -> None:
+    """The machine snapshot is read before the first ``iteration`` event (up to a
+    second, longer with Ollama down). The WebUI has created the conversation by
+    then, so a Stop in that window used to leave an untitled, empty thread."""
+    import asyncio
+    import time
+
+    from nvh.integrations.wizard import chat as chat_mod
+
+    add_message = AsyncMock()
+    monkeypatch.setattr("nvh.storage.repository.add_message", add_message, raising=False)
+
+    def slow_snapshot(*args, **kwargs):
+        time.sleep(0.6)
+        return _EMPTY_SNAPSHOT
+
+    seen: list[dict[str, Any]] = []
+
+    async def consume() -> None:
+        async for event in chat_mod.wizard_chat_stream("are you there?", conversation_id="conv-prep"):
+            seen.append(event)
+
+    with (
+        patch("nvh.api.server.get_engine", return_value=_fake_engine([["never reached"]])),
+        patch("nvh.integrations.wizard.context.wizard_context", side_effect=slow_snapshot),
+    ):
+        task = asyncio.ensure_future(consume())
+        await asyncio.sleep(0.15)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await _stopped_writes_done()
+
+    assert seen == []
+    user, asst, meta = _stored_pair(add_message)
+    assert user["content"] == "are you there?"
+    assert asst["content"].startswith(chat_mod.WIZARD_STOPPED_EMPTY_TEXT)
+    assert meta["stopped"] is True and meta["iterations"] == 0
+    assert set(meta) <= {key for key, _ in chat_mod.WIZARD_META_KEYS}
+
+
+@pytest.mark.asyncio
+async def test_a_cancel_during_the_final_write_does_not_store_the_turn_twice(monkeypatch) -> None:
+    """The finished turn's write is two transactions. A disconnect between them
+    used to cancel the write half-way and then store the whole turn again as
+    "stopped": two questions in the thread and the totals counted twice."""
+    import asyncio
+
+    from nvh.integrations.wizard import chat as chat_mod
+
+    roles: list[str] = []
+    completed: list[str] = []
+    in_second_write = asyncio.Event()
+
+    async def add_message(**kwargs):
+        roles.append(kwargs["role"])
+        if kwargs["role"] == "assistant":
+            in_second_write.set()
+            await asyncio.sleep(0.2)  # the window the disconnect lands in
+        completed.append(kwargs["role"])
+        return None
+
+    monkeypatch.setattr("nvh.storage.repository.add_message", AsyncMock(side_effect=add_message), raising=False)
+    contents: list[str] = []
+    real = chat_mod._persist_wizard_turn
+
+    async def spy(conversation_id, **kwargs):
+        contents.append(str((kwargs.get("metadata") or {}).get("stopped")))
+        await real(conversation_id, **kwargs)
+
+    monkeypatch.setattr(chat_mod, "_persist_wizard_turn", spy)
+
+    async def consume() -> None:
+        async for _event in chat_mod.wizard_chat_stream("hi", conversation_id="conv-race"):
+            pass
+
+    with (
+        patch("nvh.api.server.get_engine", return_value=_fake_engine([["All done."]])),
+        patch("nvh.integrations.wizard.context.wizard_context", return_value=_EMPTY_SNAPSHOT),
+    ):
+        task = asyncio.ensure_future(consume())
+        await asyncio.wait_for(in_second_write.wait(), timeout=10)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await _stopped_writes_done()
+
+    assert roles == ["user", "assistant"]  # one pair: the write finished, no "stopped" copy
+    assert completed == ["user", "assistant"]  # and the second half ran to its end after the cancel
+    assert contents == ["None"]
+
+
+@pytest.mark.asyncio
+async def test_a_stop_while_the_fallback_answer_is_being_built_stores_the_turn(monkeypatch) -> None:
+    """The model call failed and the stream moved on to its fallback answer. A
+    stop landing there is raised inside the ``except`` branch, which the
+    stopped-turn clause beside it does not cover: nothing was stored."""
+    import asyncio
+
+    from nvh.integrations.wizard import chat as chat_mod
+
+    add_message = AsyncMock()
+    monkeypatch.setattr("nvh.storage.repository.add_message", add_message, raising=False)
+    engine = _fake_engine([[]])
+    engine.registry.get.return_value.stream = MagicMock(side_effect=TimeoutError("the model timed out"))
+    in_fallback = asyncio.Event()
+
+    async def slow_fallback(question, *, home_dir):
+        in_fallback.set()
+        await asyncio.sleep(3600)
+
+    monkeypatch.setattr(chat_mod, "_deterministic_fallback", slow_fallback)
+
+    async def consume() -> None:
+        async for _event in chat_mod.wizard_chat_stream("what can I run?", conversation_id="conv-err-stop"):
+            pass
+
+    with (
+        patch("nvh.api.server.get_engine", return_value=engine),
+        patch("nvh.integrations.wizard.context.wizard_context", return_value=_EMPTY_SNAPSHOT),
+    ):
+        task = asyncio.ensure_future(consume())
+        await asyncio.wait_for(in_fallback.wait(), timeout=10)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await _stopped_writes_done()
+
+    user, asst, meta = _stored_pair(add_message)
+    assert user["role"] == "user" and user["content"] == "what can I run?"
+    assert asst["content"].startswith(chat_mod.WIZARD_STOPPED_EMPTY_TEXT)
+    assert meta["stopped"] is True and meta["streamed"] is True
+
+
+@pytest.mark.asyncio
+async def test_a_stream_closed_at_the_error_event_keeps_the_one_fallback_turn(monkeypatch) -> None:
+    """The fallback answer was stored before its ``error`` event went out, so a
+    client that leaves at that event must not add a "stopped" copy."""
+    from nvh.integrations.wizard import chat as chat_mod
+
+    add_message = AsyncMock()
+    monkeypatch.setattr("nvh.storage.repository.add_message", add_message, raising=False)
+    monkeypatch.setattr(chat_mod, "_deterministic_fallback", AsyncMock(return_value="Here is what I can see."))
+    engine = _fake_engine([[]])
+    engine.registry.get.return_value.stream = MagicMock(side_effect=TimeoutError("the model timed out"))
+    with (
+        patch("nvh.api.server.get_engine", return_value=engine),
+        patch("nvh.integrations.wizard.context.wizard_context", return_value=_EMPTY_SNAPSHOT),
+    ):
+        stream = chat_mod.wizard_chat_stream("what can I run?", conversation_id="conv-err-once")
+        async for event in stream:
+            if event["type"] == "error":
+                break
+        await stream.aclose()
+        await _stopped_writes_done()
+
+    _user, asst, meta = _stored_pair(add_message)  # exactly one pair
+    assert asst["content"].startswith("Here is what I can see.")
+    assert meta.get("stopped") is not True
+
+
+@pytest.mark.asyncio
+async def test_a_stopped_turn_names_the_model_that_was_answering(monkeypatch) -> None:
+    """The served model used to reach the loop only with the meter, after the
+    provider's stream ended, so a turn stopped mid-answer was stored under the
+    routed name: a model the machine may not have."""
+    from nvh.integrations.wizard import chat as chat_mod
+
+    add_message = AsyncMock()
+    monkeypatch.setattr("nvh.storage.repository.add_message", add_message, raising=False)
+
+    async def _gen():
+        for text in ("Your GPU ", "can run ", "quite a lot"):
+            yield MagicMock(delta=text, model="ollama/gemma4:e4b")
+
+    engine = _fake_engine([[]])  # routed: ollama/gemma3:4b
+    engine.registry.get.return_value.stream = MagicMock(side_effect=lambda **kw: _gen())
+    with (
+        patch("nvh.api.server.get_engine", return_value=engine),
+        patch("nvh.integrations.wizard.context.wizard_context", return_value=_EMPTY_SNAPSHOT),
+    ):
+        stream = chat_mod.wizard_chat_stream("what can I run?", conversation_id="conv-served")
+        async for event in stream:
+            if event["type"] == "token":
+                break
+        await stream.aclose()
+        await _stopped_writes_done()
+
+    _user, asst, meta = _stored_pair(add_message)
+    assert asst["model"] == "ollama/gemma4:e4b" and meta["stopped"] is True
+
+
+@pytest.mark.asyncio
+async def test_the_token_filter_says_who_is_answering_as_soon_as_a_chunk_does() -> None:
+    from nvh.integrations.wizard import chat as chat_mod
+
+    async def chunks():
+        yield MagicMock(delta="Hello ", model="ollama/a")
+        yield MagicMock(delta="there", model="ollama/a")
+        yield MagicMock(delta="", model="ollama/a")
+
+    events = [e async for e in chat_mod._filtered_token_stream(chunks())]
+    kinds = [kind for kind, _ in events]
+    assert kinds[0] == "model" and kinds.count("model") == 1  # once, before the first token
+    assert dict(events)["model"] == "ollama/a" and dict(events)["meter"]["model"] == "ollama/a"
+
+    async def nameless():
+        yield MagicMock(delta="x")
+
+    assert "model" not in [kind for kind, _ in [e async for e in chat_mod._filtered_token_stream(nameless())]]
+
+
+@pytest.mark.asyncio
+async def test_a_stopped_turn_logs_what_its_finished_iterations_spent(monkeypatch) -> None:
+    """Iteration 1 is metered and asks for a tool; the stop lands in iteration 2.
+    The conversation row carries that spend, so the ledger the budget reads must
+    too, exactly as on the error path."""
+    import asyncio
+
+    from nvh.integrations.wizard import chat as chat_mod
+
+    add_message = AsyncMock()
+    monkeypatch.setattr("nvh.storage.repository.add_message", add_message, raising=False)
+    engine = _metered_engine([(["Checking.\n", _REFRESH + "\n"], 10, 5, "0.02", "ollama/served:1b")])
+    first_stream = engine.registry.get.return_value.stream.side_effect
+    calls = {"n": 0}
+
+    def stream_fn(**kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return first_stream(**kwargs)
+
+        async def _stall():
+            await asyncio.sleep(3600)
+            yield MagicMock(delta="never")
+
+        return _stall()
+
+    engine.registry.get.return_value.stream = MagicMock(side_effect=stream_fn)
+    seen: list[dict[str, Any]] = []
+
+    async def consume() -> None:
+        async for event in chat_mod.wizard_chat_stream("refresh my models", conversation_id="conv-ledger"):
+            seen.append(event)
+
+    with (
+        patch("nvh.api.server.get_engine", return_value=engine),
+        patch("nvh.integrations.wizard.context.wizard_context", return_value=_EMPTY_SNAPSHOT),
+        patch(
+            "nvh.integrations.wizard.chat._run_auto_tool",
+            new=AsyncMock(return_value={"ok": True, "result": {"count": 3}, "safety_class": "auto"}),
+        ),
+    ):
+        task = asyncio.ensure_future(consume())
+        for _ in range(300):
+            if sum(1 for e in seen if e["type"] == "iteration") >= 2:
+                break
+            await asyncio.sleep(0.01)
+        assert sum(1 for e in seen if e["type"] == "iteration") >= 2, [e["type"] for e in seen]
+        await asyncio.sleep(0.02)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await _stopped_writes_done()
+
+    engine._log_query.assert_awaited_once()
+    response = engine._log_query.await_args.args[0]
+    assert (response.usage.input_tokens, response.usage.output_tokens) == (10, 5)
+    assert float(response.cost_usd) == pytest.approx(0.02)
+    _user, asst, meta = _stored_pair(add_message)
+    assert meta["stopped"] is True and asst["cost_usd"] == Decimal("0.02")
+
+
+@pytest.mark.asyncio
+async def test_a_finished_turn_is_logged_once(monkeypatch) -> None:
+    from nvh.integrations.wizard import chat as chat_mod
+
+    monkeypatch.setattr("nvh.storage.repository.add_message", AsyncMock(), raising=False)
+    engine = _metered_engine([(["Hello"], 3, 2, "0.004", "ollama/served:1b")])
+    with (
+        patch("nvh.api.server.get_engine", return_value=engine),
+        patch("nvh.integrations.wizard.context.wizard_context", return_value=_EMPTY_SNAPSHOT),
+    ):
+        stream = chat_mod.wizard_chat_stream("hi", conversation_id="conv-once")
+        async for event in stream:
+            if event["type"] == "done":
+                break
+        await stream.aclose()
+        await _stopped_writes_done()
+    engine._log_query.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_a_finished_unmetered_turn_cut_off_in_its_final_write_is_still_logged(monkeypatch) -> None:
+    """The provider reported no usage, so every total is zero. The turn ran to
+    its end and its write was under way when the client left: the stopped-turn
+    path logged only "real spend" and this was the one landing that lost the
+    ledger row (the same turn without the disconnect writes one)."""
+    import asyncio
+
+    from nvh.integrations.wizard import chat as chat_mod
+
+    in_second_write = asyncio.Event()
+
+    async def add_message(**kwargs):
+        if kwargs["role"] == "assistant":
+            in_second_write.set()
+            await asyncio.sleep(0.2)
+        return None
+
+    monkeypatch.setattr("nvh.storage.repository.add_message", AsyncMock(side_effect=add_message), raising=False)
+    engine = _fake_engine([["All done."]])
+    engine._log_query = AsyncMock()
+
+    async def consume() -> None:
+        async for _event in chat_mod.wizard_chat_stream("hi", conversation_id="conv-unmetered"):
+            pass
+
+    with (
+        patch("nvh.api.server.get_engine", return_value=engine),
+        patch("nvh.integrations.wizard.context.wizard_context", return_value=_EMPTY_SNAPSHOT),
+    ):
+        task = asyncio.ensure_future(consume())
+        await asyncio.wait_for(in_second_write.wait(), timeout=10)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await _stopped_writes_done()
+
+    engine._log_query.assert_awaited_once()

@@ -11,6 +11,11 @@
  *                                                       own" when neither is
  *                                                       wired)
  *
+ * Order matters for the portrait: the generate route draws for a profile
+ * that is already on disk (404 otherwise), so Generate Portrait saves the
+ * agent first and then asks for the image. After that the name is fixed and
+ * closing the modal still reports the agent to the caller.
+ *
  * Kept intentionally simple: title + description + persona prompt + a couple
  * of LLM knobs (provider/model/temperature) + portrait. Power users can edit
  * the YAML directly under NVH_HOME/agent-profiles/.
@@ -18,7 +23,9 @@
 
 import { useEffect, useRef, useState } from 'react';
 import AgentAvatar from '@/components/AgentAvatar';
+import { portraitRefusal } from '@/lib/agentPortrait';
 import {
+  getApiAuthHeaders,
   listAgentProfiles,
   profileAvatarUrl,
   saveAgentProfile,
@@ -35,6 +42,21 @@ import {
  */
 const AVATAR_GENERATE_FALLBACK =
   'Image generation isn’t configured (no NVIDIA API key, no local ComfyUI). Upload an image instead.';
+
+/** The generate route's answer: the `data` envelope when it drew or declined,
+ * FastAPI's bare `detail` when it refused the request (401, 404). */
+interface GenerateData {
+  ok?: boolean;
+  error?: unknown;
+  hint?: unknown;
+  backend?: unknown;
+  plan?: string | { summary?: unknown } | null;
+}
+
+interface GenerateResponse {
+  data?: GenerateData;
+  detail?: unknown;
+}
 
 interface Props {
   open: boolean;
@@ -95,6 +117,10 @@ export default function CreateAgentModal({ open, onClose, onCreated, toolNames }
   const [error, setError] = useState<string | null>(null);
   const [avatarPreview, setAvatarPreview] = useState<string | null>(null);
   const [generating, setGenerating] = useState(false);
+  // The name this modal has already saved. Generate Portrait saves the agent
+  // before it draws (see handleGenerate), so from then on the agent exists
+  // whether or not Save Agent is pressed.
+  const [savedSlug, setSavedSlug] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   // Declared before the early return below so hook order is stable.
   const pendingUpload = useRef<File | null>(null);
@@ -111,12 +137,40 @@ export default function CreateAgentModal({ open, onClose, onCreated, toolNames }
     setToolsAllowed(new Set());
     setError(null);
     setAvatarPreview(null);
+    setSavedSlug(null);
+    // The ref outlives a close: without this the image picked for the last
+    // agent would be uploaded as the next one's portrait.
+    pendingUpload.current = null;
   }, [open]);
 
   if (!open) return null;
 
   const slug = name.trim().toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '');
   const canSave = slug.length > 0 && title.trim().length > 0 && systemPrompt.trim().length > 0;
+
+  // Every way out that is not Save Agent. An agent Generate Portrait already
+  // saved is reported to the caller here, so its list shows what is on disk.
+  const close = () => {
+    if (savedSlug) onCreated?.(savedSlug);
+    onClose();
+  };
+
+  const profilePayload = () => {
+    const tools = toolsAllowed.size > 0 ? Array.from(toolsAllowed) : null;
+    const temp = temperature ? Number.parseFloat(temperature) : null;
+    return {
+      name: slug,
+      title: title.trim(),
+      description: description.trim(),
+      system_prompt: systemPrompt.trim(),
+      provider: provider.trim(),
+      model: model.trim(),
+      temperature: Number.isFinite(temp) ? (temp as number) : null,
+      max_tokens: null,
+      tools_allowed: tools,
+      tags: [],
+    };
+  };
 
   const pickFile = () => fileInputRef.current?.click();
 
@@ -145,23 +199,27 @@ export default function CreateAgentModal({ open, onClose, onCreated, toolNames }
       setError('Pick a name first so the portrait can be saved against it.');
       return;
     }
+    if (!canSave) {
+      setError(
+        'Fill in the display title and the persona first. A portrait is drawn for a saved agent, so Generate Portrait saves this one before it draws.',
+      );
+      return;
+    }
     setGenerating(true);
     setError(null);
     try {
-      // We POST to the generate endpoint optimistically; the image helper
-      // (NVIDIA-hosted, else local ComfyUI) may return ok=false with a clear
-      // hint, which we surface as an info message rather than an error (it's
-      // the expected first-run state). The envelope's `backend` and `plan`
-      // (0.46) ride along in that message.
+      // The generate route draws for a profile that is on disk and answers
+      // 404 for any other name, so the agent is saved first. A new agent
+      // could never get a portrait while this ran the other way round.
+      await saveAgentProfile(profilePayload());
+      setSavedSlug(slug);
       const res = await fetch(
         `${getApiBaseLocal()}/v1/wizard/profiles/${encodeURIComponent(slug)}/avatar/generate`,
         {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            // Auth: the global api.ts handles this for us via fetch wrappers,
-            // but the modal's small-surface direct call mirrors that pattern.
-          },
+          // The route sits behind require_auth like the rest of the API and
+          // lib/api.ts has no helper for it, so its headers are sent here.
+          headers: { 'Content-Type': 'application/json', ...getApiAuthHeaders() },
           body: JSON.stringify({
             name: slug,
             prompt: description ? `Portrait avatar of an AI agent. ${description}. plain studio background, soft lighting, head-and-shoulders framing, no text.` : null,
@@ -169,25 +227,34 @@ export default function CreateAgentModal({ open, onClose, onCreated, toolNames }
           }),
         },
       );
-      const env = await res.json();
-      const ok = env?.data?.ok;
-      if (ok) {
+      // A refusal is FastAPI's `{detail}` (401, 404) or, from a proxy, not
+      // JSON at all; only a drawn-or-not answer carries the `data` envelope.
+      const env: GenerateResponse | null = await res.json().catch(() => null);
+      const data: GenerateData = env?.data ?? {};
+      if (res.ok && data.ok) {
+        // The portrait on disk is now the drawn one: a file picked earlier
+        // must not replace it at save.
+        pendingUpload.current = null;
         // Bust the cache so the avatar reload picks up the new image.
         setAvatarPreview(`/v1/wizard/profiles/${slug}/avatar?t=${Date.now()}`);
       } else {
-        const data = env?.data ?? {};
-        const base: string = data.hint || data.error || AVATAR_GENERATE_FALLBACK;
-        const backend = typeof data.backend === 'string' && data.backend ? data.backend : '';
         // The avatar route sends `plan` as the planner's summary STRING
         // (server.py `plan_summary`); an object with `summary` is tolerated.
         const rawPlan: unknown = typeof data.plan === 'string' ? data.plan : data.plan?.summary;
-        const planLine = typeof rawPlan === 'string' ? rawPlan.trim() : '';
+        // The server's own reason, not one fixed sentence: a missing key, a
+        // missing profile, no image backend and a failed backend read apart.
         setError(
-          [
-            base,
-            backend && !base.includes(backend) ? `Backend: ${backend}.` : '',
-            planLine ? `Plan: ${planLine}` : '',
-          ].filter(Boolean).join(' '),
+          portraitRefusal(
+            {
+              status: res.status,
+              detail: env?.detail,
+              error: data.error,
+              hint: data.hint,
+              backend: data.backend,
+              plan: rawPlan,
+            },
+            { name: slug, fallback: AVATAR_GENERATE_FALLBACK },
+          ).message,
         );
       }
     } catch (err) {
@@ -202,20 +269,7 @@ export default function CreateAgentModal({ open, onClose, onCreated, toolNames }
     setSaving(true);
     setError(null);
     try {
-      const tools = toolsAllowed.size > 0 ? Array.from(toolsAllowed) : null;
-      const temp = temperature ? Number.parseFloat(temperature) : null;
-      await saveAgentProfile({
-        name: slug,
-        title: title.trim(),
-        description: description.trim(),
-        system_prompt: systemPrompt.trim(),
-        provider: provider.trim(),
-        model: model.trim(),
-        temperature: Number.isFinite(temp) ? (temp as number) : null,
-        max_tokens: null,
-        tools_allowed: tools,
-        tags: [],
-      });
+      await saveAgentProfile(profilePayload());
       if (pendingUpload.current) {
         await uploadAgentAvatar(slug, pendingUpload.current);
       }
@@ -244,7 +298,7 @@ export default function CreateAgentModal({ open, onClose, onCreated, toolNames }
     <div
       className="fixed inset-0 z-50 flex items-center justify-center p-4"
       style={{ background: 'rgba(0,0,0,0.5)' }}
-      onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}
+      onClick={(e) => { if (e.target === e.currentTarget) close(); }}
     >
       <div
         className="w-full max-w-2xl rounded-lg border shadow-xl"
@@ -256,7 +310,7 @@ export default function CreateAgentModal({ open, onClose, onCreated, toolNames }
           </div>
           <button
             type="button"
-            onClick={onClose}
+            onClick={close}
             className="text-sm font-mono"
             style={{ color: 'var(--text-muted)' }}
           >
@@ -267,11 +321,14 @@ export default function CreateAgentModal({ open, onClose, onCreated, toolNames }
         <div className="flex flex-col gap-4 p-4 sm:flex-row">
           {/* Avatar pane */}
           <div className="flex w-full flex-col items-center gap-2 sm:w-40">
-            <AgentAvatar profile={previewProfile} size="lg" />
+            {/* Keyed on the preview: AgentAvatar remembers a failed load, and a
+                newly drawn portrait must get a fresh try. */}
+            <AgentAvatar key={avatarPreview ?? 'none'} profile={previewProfile} size="lg" />
             <button
               type="button"
               onClick={handleGenerate}
-              disabled={generating || !slug}
+              disabled={generating || saving || !slug}
+              title="Saves the agent first: a portrait is drawn for a saved agent."
               className="btn-primary w-full px-2 py-1 text-[10px] font-mono disabled:opacity-50"
             >
               {generating ? 'Generating…' : 'Generate Portrait'}
@@ -303,11 +360,19 @@ export default function CreateAgentModal({ open, onClose, onCreated, toolNames }
               <input
                 value={name}
                 onChange={(e) => setName(e.target.value)}
+                // Once Generate Portrait has saved the agent, a new name would
+                // leave that one behind with the portrait attached to it.
+                readOnly={savedSlug !== null}
                 placeholder="e.g. my-helper"
                 className="rounded-sm border px-2 py-1 text-xs font-mono"
                 style={{ background: 'var(--bg-card)', borderColor: 'var(--border)', color: 'var(--text-primary)' }}
               />
-              {name && slug !== name && (
+              {savedSlug ? (
+                <span style={{ color: 'var(--text-faint)' }}>
+                  Saved as <span className="text-[#76B900]">{savedSlug}</span> for the portrait, so the name is
+                  fixed now. Save Agent keeps your other edits.
+                </span>
+              ) : name && slug !== name && (
                 <span style={{ color: 'var(--text-faint)' }}>Saved as: <span className="text-[#76B900]">{slug}</span></span>
               )}
             </label>
@@ -417,17 +482,18 @@ export default function CreateAgentModal({ open, onClose, onCreated, toolNames }
               <button
                 type="button"
                 onClick={handleSave}
-                disabled={!canSave || saving}
+                disabled={!canSave || saving || generating}
                 className="btn-primary px-3 py-1.5 text-xs font-mono disabled:opacity-50"
               >
                 {saving ? 'Saving…' : 'Save Agent'}
               </button>
               <button
                 type="button"
-                onClick={onClose}
+                onClick={close}
                 className="btn-secondary px-3 py-1.5 text-xs font-mono"
               >
-                Cancel
+                {/* Nothing is left to cancel once the agent is on disk. */}
+                {savedSlug ? 'Close' : 'Cancel'}
               </button>
             </div>
           </div>

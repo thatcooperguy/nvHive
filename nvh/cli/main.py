@@ -8391,7 +8391,7 @@ def workstation(
 
     # If --launch is set but the user didn't opt out of local AI, imply
     # with_local_ai=True. The everything-just-works-out-of-the-box contract
-    # means the WebUI shouldn't open a /setup page where Ollama is still
+    # means the WebUI shouldn't open while /setup still shows Ollama as
     # MISSING-RUNTIME. install.sh runs its own Ollama install + model pull
     # before invoking workstation, so this is belt-and-suspenders for users
     # who run `nvh workstation --launch` directly (skipping curl|bash).
@@ -8605,6 +8605,7 @@ def workstation(
         webui(
             install_only=False,
             port=port,
+            host=None,
             uninstall=False,
             clean=False,
             yes=True,
@@ -8626,6 +8627,15 @@ def webui(
     port: int = typer.Option(
         0, "--port",
         help="Port for the web UI (0 = auto-select: 80, 3000, 3001, 3002, 8080)",
+    ),
+    # None means "not given": NVH_WEBUI_HOST, then 127.0.0.1
+    # (services.webui_bind_host). Loopback by default like `nvh serve`.
+    host: str | None = typer.Option(
+        None, "--host",
+        help=(
+            "Bind address for the web UI (default: NVH_WEBUI_HOST, else 127.0.0.1; "
+            "LAN exposure needs an explicit --host 0.0.0.0)"
+        ),
     ),
     uninstall: bool = typer.Option(
         False, "--uninstall",
@@ -8674,6 +8684,7 @@ def webui(
         nvh webui              # install (if needed) and launch on port 3000
         nvh webui --install    # install dependencies only
         nvh webui --port 8080  # launch on a different port
+        nvh webui --host 0.0.0.0  # reachable from the LAN (set HIVE_API_KEY first)
         nvh webui --dev        # run Next.js dev mode for WebUI development
         nvh webui --clean      # wipe node_modules/.next, keep source
         nvh webui --uninstall  # remove the downloaded Web UI entirely
@@ -8878,8 +8889,8 @@ def webui(
         # Firefox download. On minimal Linux desktops (e.g. rented cloud
         # GPU desktops) Chromium is already in the taskbar; the
         # Firefox download is slow and can be blocked by network policy,
-        # so trying it first leaves users staring at "Browser:
-        # http://localhost:3000/setup" with nothing visibly opening.
+        # so trying it first leaves users staring at "WebUI:
+        # http://127.0.0.1:3000" with nothing visibly opening.
         rootless_firefox = _rootless_firefox_binary()
         if rootless_firefox:
             console.print(f"  Opening WebUI in rootless Firefox at [bold]{url}[/bold]")
@@ -8934,7 +8945,7 @@ def webui(
             _webui_log(f"browser auto-open failed: {exc}")
             return False
 
-    def _schedule_browser_open(url: str, port_to_wait_for: int) -> None:
+    def _schedule_browser_open(url: str, host_to_wait_for: str, port_to_wait_for: int) -> None:
         if not open_browser:
             _webui_log(f"browser auto-open disabled for {url}")
             return
@@ -8942,7 +8953,7 @@ def webui(
         def _worker() -> None:
             for _ in range(120):
                 try:
-                    with socket.create_connection(("127.0.0.1", port_to_wait_for), timeout=0.25):
+                    with socket.create_connection((host_to_wait_for, port_to_wait_for), timeout=0.25):
                         break
                 except OSError:
                     time.sleep(0.25)
@@ -9320,13 +9331,28 @@ def webui(
     # --- Smart setup: hostname + best port ---
     import socket
 
+    from nvh.cli.services import (
+        forget_webui_bind,
+        note_webui_bind,
+        webui_bind_host,
+        webui_exposure_warning,
+        webui_local_host,
+        webui_server_command,
+        webui_url,
+    )
     from nvh.integrations.workspace.hostname import add_hostname, is_hostname_configured
+
+    # Where Next.js binds, and where this machine reaches it. Loopback
+    # unless --host or NVH_WEBUI_HOST says otherwise.
+    bind_host = webui_bind_host(host)
+    local_host = webui_local_host(bind_host)
 
     def _port_available(p: int) -> bool:
         """Check if a port is free to bind."""
         try:
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-                s.bind(("127.0.0.1", p))
+            family = socket.AF_INET6 if ":" in local_host else socket.AF_INET
+            with socket.socket(family, socket.SOCK_STREAM) as s:
+                s.bind((local_host, p))
                 return True
         except OSError:
             return False
@@ -9368,10 +9394,11 @@ def webui(
             raise typer.Exit(1)
         chosen_port = port
 
-    # Step 3: Build the access URL
-    host_label = "nvhive" if is_hostname_configured() else "localhost"
-    port_suffix = "" if chosen_port == 80 else f":{chosen_port}"
-    access_url = f"http://{host_label}{port_suffix}"
+    # Step 3: Build the access URL. 127.0.0.1 rather than localhost: the
+    # server is bound to IPv4 loopback and localhost can resolve to ::1 first.
+    access_url = webui_url(
+        chosen_port, bind_host, alias="nvhive" if is_hostname_configured() else None,
+    )
 
     # Step 4: Ensure the API server (nvh serve) is running. The web UI
     # makes fetch calls to http://localhost:8000 by default, and will
@@ -9637,11 +9664,15 @@ def webui(
         )
 
     console.print("[bold]Starting nvHive Web UI...[/bold]")
-    console.print(f"  WebUI: {access_url}")
-    _webui_log(f"Starting WebUI at {access_url}")
-    browser_url = f"{access_url}/setup"
-    console.print(f"  Browser: {browser_url}")
-    _schedule_browser_open(browser_url, chosen_port)
+    exposure = webui_exposure_warning(bind_host, chosen_port)
+    if exposure:
+        console.print(f"  [yellow]![/yellow] {exposure}")
+    console.print(f"  WebUI: {escape(access_url)}")
+    _webui_log(f"Starting WebUI at {access_url} (bound to {bind_host})")
+    # The browser opens on the chat home, which carries the guided first
+    # run; /setup is one click away under Settings → Get started.
+    console.print(f"  [dim]Setup lives at {escape(access_url)}/setup (Settings → Get started)[/dim]")
+    _schedule_browser_open(access_url, local_host, chosen_port)
     if api_proc is not None:
         # Daemonized (start_new_session=True above) — the API survives
         # Ctrl+C on this terminal AND `nvh webui` exit. This message used
@@ -9658,11 +9689,15 @@ def webui(
     console.print()
 
     try:
-        command = [npm, "run", "dev" if dev else "start", "--", "-p", str(chosen_port)]
+        command = webui_server_command(npm, dev=dev, host=bind_host, port=chosen_port)
+        # --host and this shell's NVH_WEBUI_HOST are invisible to `nvh
+        # services` run from another shell; the note tells it where to look.
+        note_webui_bind(chosen_port, bind_host)
         subprocess.run(command, cwd=web_dir, env=webui_env)
     except KeyboardInterrupt:
         console.print("\n[dim]Web UI stopped.[/dim]")
     finally:
+        forget_webui_bind(chosen_port, bind_host)
         # The API server is now DAEMONIZED (start_new_session=True above), so
         # we intentionally do NOT terminate it on `nvh webui` exit. The user
         # explicitly asked for "everything should just work out of the box"
@@ -10954,16 +10989,23 @@ def costs(
       nvh costs week         # this week
       nvh costs month        # this month
     """
-    async def _run():
-        try:
-            from nvh.core.cost_tracker import format_cost_report, get_cost_report
-        except ImportError:
-            console.print("[red]Cost tracker not available.[/red]")
-            return
-        report = await get_cost_report(period)
-        console.print(format_cost_report(report))
+    # Not named _run: that would shadow the module-level helper called below.
+    async def _run_costs():
+        from nvh.core.cost_tracker import PERIODS, format_cost_report, get_cost_report
 
-    _run(_run())
+        key = period.strip().lower()
+        if key not in PERIODS:
+            console.print(f"[red]Unknown period: {escape(period)}[/red] (use {', '.join(PERIODS)})")
+            raise typer.Exit(1)
+        try:
+            report = await get_cost_report(key)
+        except Exception as e:
+            console.print(f"[red]Could not read the usage ledger: {escape(str(e))}[/red]")
+            raise typer.Exit(1)
+        # markup off: a provider name is printed as logged, brackets and all
+        console.print(format_cost_report(report), markup=False, highlight=False)
+
+    _run(_run_costs())
 
 
 # ---------------------------------------------------------------------------
@@ -13538,7 +13580,7 @@ def services_start(
     ctx: typer.Context,
     open_browser: bool = typer.Option(
         True, "--open/--no-open",
-        help="Open http://localhost:<webui_port>/setup when WebUI is ready",
+        help="Open the WebUI (the chat home) in your browser when every service is ready",
     ),
 ) -> None:
     """Boot the whole pipeline in order, with real health gates.
@@ -13554,7 +13596,7 @@ def services_start(
     from rich.live import Live
     from rich.table import Table
 
-    from nvh.cli.services import snapshot, start_pipeline
+    from nvh.cli.services import snapshot, start_pipeline, webui_listening_host, webui_url
     from nvh.integrations.workspace.storage import storage_layout
 
     ports = ctx.obj or {}
@@ -13695,10 +13737,14 @@ def services_start(
     # audit: it was gated on open_browser, so `--no-open` — the exact
     # flag scripted/SSH runs use — silently dropped the degraded-mode
     # warning). Only the trailing destination line varies.
+    # The chat home (what start_pipeline opened), with a pointer to setup.
+    # Named where the WebUI answers: one that was already up on another
+    # interface was left in place.
+    home_url = webui_url(webui_port, webui_listening_host(webui_port))
     if open_browser:
-        dest = f"Browser → http://localhost:{webui_port}/setup"
+        dest = f"Browser → {escape(home_url)}"
     else:
-        dest = f"WebUI at http://localhost:{webui_port}/setup"
+        dest = f"WebUI at {escape(home_url)}"
     if smoke_state == "degraded":
         console.print(
             f"\n[yellow]Services up, Wizard running in fallback mode.[/yellow]\n"
@@ -13710,6 +13756,7 @@ def services_start(
             f"\n[green]All services healthy.[/green] "
             f"{dest}"
         )
+    console.print(f"  [dim]Setup lives at {escape(home_url)}/setup (Settings → Get started)[/dim]")
 
 
 @services_app.command("restart")
@@ -13791,20 +13838,25 @@ def services_stop(
         kill_stale_port,
         pids_listening_on_port,
         port_listening,
+        webui_listening_host,
     )
 
     ports = ctx.obj or {}
     api_port = ports.get("api_port", 8000)
     webui_port = ports.get("webui_port", 3000)
+    # Where a WebUI answers, which need not be where this shell would bind
+    # one (`nvh webui --host <interface>` in another terminal). None when
+    # nothing answers.
+    webui_host = webui_listening_host(webui_port)
 
-    def _verify_released(port: int) -> bool:
+    def _verify_released(port: int, host: str = "127.0.0.1") -> bool:
         # 2026-06-10 audit: the ✓ used to print unconditionally right
         # after the kill call — which is best-effort and a silent no-op
         # when fuser/lsof are missing. Re-probe the port (up to ~3s for
         # a graceful SIGTERM shutdown) so "stopped" means stopped.
         deadline = time.monotonic() + 3.0
         while time.monotonic() < deadline:
-            if not port_listening(port):
+            if not port_listening(port, host=host):
                 return True
             time.sleep(0.25)
         return False
@@ -13820,9 +13872,9 @@ def services_stop(
 
     console.print("[bold]Stopping nvHive services...[/bold]")
     # WebUI first (reverse dependency order).
-    if port_listening(webui_port):
+    if webui_host:
         kill_stale_port(webui_port)
-        if _verify_released(webui_port):
+        if _verify_released(webui_port, host=webui_host):
             console.print(f"  [green]✓[/green] WebUI on :{webui_port} stopped")
         else:
             _still_listening_warning("WebUI", webui_port)

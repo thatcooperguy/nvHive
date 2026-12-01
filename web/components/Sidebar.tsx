@@ -454,7 +454,10 @@ export default function Sidebar({
     <>
       <aside
         className={`flex flex-col border-r transition-all duration-300 ${
-          topOffset ? 'h-[calc(100vh-2rem)] sticky top-8' : 'h-screen'
+          // 3.5rem = the shell's pt-14: the top bar (32px) plus the collapsed
+          // SystemConsole strip (24px). On the chat home the parent is already
+          // padded past the strip, so the rail fills it.
+          topOffset ? 'h-[calc(100vh-3.5rem)] sticky top-14' : 'h-full'
         } ${collapsed ? 'w-14' : 'w-64'}`}
         style={{
           background: 'var(--bg-secondary)',
@@ -618,8 +621,10 @@ export default function Sidebar({
             );
           })}
 
-          {/* API status + collapse toggle */}
-          <div className="border-t border-[#eeeeee] dark:border-[#1f1f1f]">
+          {/* API status + collapse toggle. pb-12 keeps both rows clear of the
+              fixed Debug Report button (left-3 bottom-3, 35px tall), which
+              otherwise sits on top of them and of the Settings row. */}
+          <div className="border-t border-[#eeeeee] dark:border-[#1f1f1f] pb-12">
             {!collapsed && (
               <div className="px-3 py-2 flex items-center gap-2">
                 <span

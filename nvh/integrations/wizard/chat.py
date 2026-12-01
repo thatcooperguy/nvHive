@@ -122,7 +122,7 @@ import logging
 import os
 import re
 import time
-from collections.abc import AsyncIterator, Collection
+from collections.abc import AsyncIterator, Collection, Coroutine
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from pathlib import Path
@@ -215,6 +215,8 @@ WIZARD_META_KEYS: tuple[tuple[str, str], ...] = (
                    'placeholder the UI shows as "cost unknown".'),
     ("latency_ms", "LLM-answered turns only: wall-clock milliseconds summed over the turn's completions."),
     ("streamed", "Streamed turns only: `true` when the streaming endpoint served the turn; absent otherwise."),
+    ("stopped", "Streamed turns only: `true` when the client ended the stream before the turn finished (Stop in "
+                "the WebUI, a closed tab); the stored text is what had streamed by then. Absent otherwise."),
 )
 
 # Profiles carrying this tag keep their whitelist exactly, even when the
@@ -407,6 +409,71 @@ def _extract_tool_calls(text: str) -> tuple[str, list[dict[str, Any]]]:
 
     stripped, calls = parse_tool_calls(text or "")
     return stripped, [{"name": call["name"], "arguments": call["arguments"]} for call in calls]
+
+
+# What a stopped turn stores when nothing had streamed yet (the WebUI says the
+# same under the question: web/lib/chatStream.ts WIZARD_STOPPED_EMPTY_NOTE).
+WIZARD_STOPPED_EMPTY_TEXT = "Stopped before the answer started."
+
+# Writes for turns whose stream the client ended. Held here so the event loop's
+# weak reference is not the only one (a task nobody holds can be collected in
+# the middle of its write); each removes itself when it finishes.
+_STOPPED_TURN_WRITES: set[asyncio.Task[None]] = set()
+
+
+def _hand_to_loop(work: Coroutine[Any, Any, None]) -> asyncio.Task[None] | None:
+    """Run ``work`` as a task of its own, held in :data:`_STOPPED_TURN_WRITES` until it finishes.
+
+    For work that must outlive the frame that asks for it: a streaming
+    generator being torn down cannot be relied on to await again (under
+    Starlette's task group every later checkpoint is cancelled once more, and a
+    generator being closed may not yield). ``None`` when there is no running
+    loop to hand it to (interpreter shutdown); the coroutine is closed then.
+    """
+    try:
+        task = asyncio.get_running_loop().create_task(work)
+    except RuntimeError:
+        work.close()
+        return None
+    _STOPPED_TURN_WRITES.add(task)
+    task.add_done_callback(_STOPPED_TURN_WRITES.discard)
+    return task
+
+
+def _persist_stopped_turn(conversation_id: str | None, **kwargs: Any) -> None:
+    """Store a turn the client stopped, from a task of its own.
+
+    Called while the streaming generator is being torn down: ``CancelledError``
+    from the request task, or ``GeneratorExit`` when the response closes the
+    generator. Best-effort like every other persist: no conversation, no write.
+    """
+    if conversation_id:
+        _hand_to_loop(_persist_wizard_turn(conversation_id, **kwargs))
+
+
+async def _persist_uninterrupted(conversation_id: str | None, **kwargs: Any) -> None:
+    """:func:`_persist_wizard_turn`, finished even if the caller is cancelled while it runs.
+
+    A turn's write is two transactions. A client that went away between them
+    cancelled the first write half-way and the cancel handler then stored the
+    whole turn again as "stopped": the thread held the question twice and the
+    conversation's totals were counted twice. The write runs as a task of its
+    own and the caller waits for it behind a shield, so a cancel ends the wait
+    and never the write. Callers mark the turn stored *before* awaiting this.
+    """
+    task = _hand_to_loop(_persist_wizard_turn(conversation_id, **kwargs))
+    if task is not None:
+        await asyncio.shield(task)
+
+
+def _stopped_before_it_began_meta() -> dict[str, Any]:
+    """The meta tail of a turn stopped while it was still being prepared (no ``turn`` exists yet)."""
+    return {
+        "source": "wizard", "v": WIZARD_META_VERSION, "used_profile": None, "profile_reason": None,
+        "iterations": 0, "tool_calls": [], "tool_results": [], "deferred_tool_calls": [],
+        "streamed": True, "stopped": True,
+    }
+
 
 
 def _native_tool_calls(raw: Any) -> list[dict[str, Any]]:
@@ -843,6 +910,62 @@ def _turn_cost_known(
     except Exception:
         logger.debug("wizard_chat: cost_known lookup failed", exc_info=True)
         return False
+
+
+def _answering_model(served: str | None, routed: str | None) -> str:
+    """The model that answered, in the catalog's spelling, for the reply and the stored row.
+
+    The router names a model; the provider may serve another. Ollama stands
+    the strongest *installed* model in for a default that was never pulled
+    (``OllamaProvider._installed_model_fallback``) and names it in its own
+    spelling, without the route prefix. Reporting the routed id put a model
+    the machine does not have in the answer's footer (``ollama ·
+    nemotron3:33b`` on a box whose only chat model was ``gemma4:e4b``).
+
+    ``served`` is the provider's word (``CompletionResponse.model``, or the
+    stream's final meter); ``routed`` is ``decision.model``. Rules, in order:
+
+    * nothing served, or nothing routed -> ``routed`` unchanged (a turn the
+      provider answered with its own default keeps the empty model it had);
+    * ``served`` carries another provider's route prefix -> ``routed`` (that
+      is not this provider's answer; test doubles and proxies do this);
+    * same model, different spelling (``models/x`` for ``gemini/x``) ->
+      ``routed``, the catalog's spelling;
+    * otherwise ``served``, given the routed id's route prefix when it has
+      none (``gemma4:e4b`` -> ``ollama/gemma4:e4b``).
+    """
+    routed = routed or ""
+    served = (served or "").strip()
+    if not served or not routed:
+        return routed
+    route = routed.split("/", 1)[0] if "/" in routed else ""
+    head = served.split("/", 1)[0] if "/" in served else ""
+    if route and head != route:
+        if head and head in _route_prefixes():
+            return routed
+        served = f"{route}/{served}"
+    if served.rsplit("/", 1)[-1] == routed.rsplit("/", 1)[-1]:
+        return routed
+    return served
+
+
+def _route_prefixes() -> frozenset[str]:
+    """Every provider name and LiteLLM route prefix nvHive knows (``groq``, ``nvidia_nim``, ``ollama``)."""
+    global _ROUTE_PREFIXES
+    if _ROUTE_PREFIXES is None:
+        from nvh.providers.specs import PROVIDER_FACTS
+
+        names: set[str] = set()
+        for spec in PROVIDER_FACTS.values():
+            names.add(spec.name)
+            prefix = (getattr(spec, "litellm_prefix", "") or "").rstrip("/")
+            if prefix:
+                names.add(prefix)
+        _ROUTE_PREFIXES = frozenset(names)
+    return _ROUTE_PREFIXES
+
+
+_ROUTE_PREFIXES: frozenset[str] | None = None
 
 
 def _cost_ceiling_reached(ceiling: float | None, total_cost_usd: float) -> bool:
@@ -2287,7 +2410,7 @@ async def wizard_chat(
                 user_question=question,
                 assistant_text=final_text,
                 provider=decision.provider or "",
-                model=decision.model or "",
+                model=_answering_model(used_model, decision.model),
                 metadata=turn.meta(
                     iterations=state.iterations,
                     tool_calls=state.pending_confirm,
@@ -2306,7 +2429,9 @@ async def wizard_chat(
                 "answer": final_text,
                 "mode": "llm",
                 "used_provider": decision.provider,
-                "used_model": decision.model,
+                # The model that answered (an installed stand-in included),
+                # not the one the router named: see _answering_model.
+                "used_model": _answering_model(used_model, decision.model),
                 "routing_reason": getattr(decision, "reason", None),
                 "context": turn.snapshot,
                 "tool_calls": state.pending_confirm,
@@ -2432,7 +2557,9 @@ async def _filtered_token_stream(
     stream: AsyncIterator[Any],
 ) -> AsyncIterator[tuple[str, Any]]:
     """Yield ``("token", text)`` for user-visible token deltas, hiding any
-    line that starts with ``TOOL_CALL:`` from the live stream. At the end
+    line that starts with ``TOOL_CALL:`` from the live stream, and
+    ``("model", name)`` the first time a chunk names the model that is
+    answering (and again if it changes). At the end
     yields ``("meter", {cost_usd, input_tokens, output_tokens, model})`` —
     read from the last chunk that reported usage/cost, zeros if none did,
     ``model`` the last chunk's string ``model`` or ``""`` — then
@@ -2461,6 +2588,10 @@ async def _filtered_token_stream(
             cost_usd = chunk_cost
         chunk_model = getattr(chunk, "model", None)
         if isinstance(chunk_model, str) and chunk_model:
+            if chunk_model != model:
+                # Said as soon as it is known, not only with the meter at the
+                # end: a turn stopped mid-answer still knows who was answering.
+                yield ("model", chunk_model)
             model = chunk_model
         if chunk_in is not None:
             input_tokens = chunk_in
@@ -2574,20 +2705,37 @@ async def wizard_chat_stream(
     single ``error`` event with a non-streamed deterministic fallback.
     """
     engine = _get_engine("wizard_chat_stream")
-    turn = await _prepare_turn(
-        question, history=history, home_dir=home_dir,
-        enable_followup=enable_followup, profile=profile, label="wizard_chat_stream", engine=engine,
-        unattended=unattended, provider=provider,
-    )
+    try:
+        turn = await _prepare_turn(
+            question, history=history, home_dir=home_dir,
+            enable_followup=enable_followup, profile=profile, label="wizard_chat_stream", engine=engine,
+            unattended=unattended, provider=provider,
+        )
+    except (asyncio.CancelledError, GeneratorExit):
+        # Stopped while the machine snapshot was still being read (up to a
+        # second, longer with Ollama down): the WebUI has already created
+        # the conversation, so keep the question.
+        _persist_stopped_turn(
+            conversation_id, user_question=question, assistant_text=WIZARD_STOPPED_EMPTY_TEXT,
+            metadata=_stopped_before_it_began_meta(),
+        )
+        raise
     prof = turn.prof
     state = _LoopState()
 
     if engine is None:
         # No engine — fall back to deterministic, emit as a single chunk so the
         # UI can show the answer without a streaming render path.
-        det = await _deterministic_fallback(question, home_dir=home_dir)
+        try:
+            det = await _deterministic_fallback(question, home_dir=home_dir)
+        except (asyncio.CancelledError, GeneratorExit):
+            _persist_stopped_turn(
+                conversation_id, user_question=question, assistant_text=WIZARD_STOPPED_EMPTY_TEXT,
+                metadata=_stopped_before_it_began_meta(),
+            )
+            raise
         result = _deterministic_result(turn, det, "engine not initialized", state=state)
-        await _persist_wizard_turn(
+        await _persist_uninterrupted(
             conversation_id, user_question=question, assistant_text=det,
             metadata=turn.meta_for(result, streamed=True),
         )
@@ -2596,6 +2744,15 @@ async def wizard_chat_stream(
 
     confirm_emitted = False
     decision: Any = None
+    # For a turn the client stops: whether it has been stored already, the
+    # visible text of the iteration in flight, and the last finished one's.
+    persisted = False
+    logged = False
+    # The turn ran to its end (not a refusal, not the fallback): it owes its
+    # ledger row even when the provider reported no usage.
+    finished = False
+    streamed_text = ""
+    final_text = ""
     # Same per-turn meter as the non-streaming path. Providers attach usage
     # and cost to the final StreamChunk, so the profile ceiling is enforceable
     # here too; latency is wall-clock per iteration. The totals live outside
@@ -2608,6 +2765,55 @@ async def wizard_chat_stream(
     # The model the final chunk named, else decision.model: its catalog row
     # decides cost_known.
     used_model: str = ""
+
+    def _store_stopped_turn() -> None:
+        """What a client-ended stream leaves behind (Stop in the WebUI, a closed tab, a dropped connection).
+
+        Until 0.47.1 nothing of such a turn was stored, so after a reload
+        the question was gone and a stopped first turn left an untitled
+        thread with no messages. The question and whatever text had
+        streamed (the iteration in flight, else the last finished one) are
+        kept, marked ``stopped``; tool cards are not, since none was shown
+        for an iteration that never finished. What iterations that did
+        finish spent goes to the ledger the budget reads, with or without a
+        conversation. Both are skipped when the turn was already stored or
+        logged, and both are handed to the loop: this frame is being torn
+        down and cannot await.
+        """
+        if not persisted:
+            _persist_stopped_turn(
+                conversation_id,
+                user_question=question,
+                assistant_text=(streamed_text or final_text).strip() or WIZARD_STOPPED_EMPTY_TEXT,
+                provider=getattr(decision, "provider", None) or "",
+                model=_answering_model(used_model, getattr(decision, "model", None)),
+                metadata=turn.meta(
+                    iterations=state.iterations,
+                    tool_calls=[],
+                    tool_results=state.tool_results,
+                    deferred_tool_calls=state.deferred_auto,
+                    streamed=True,
+                    stopped=True,
+                ),
+                input_tokens=total_input_tokens,
+                output_tokens=total_output_tokens,
+                cost_usd=total_cost_usd,
+                latency_ms=total_latency_ms,
+            )
+        # ``finished``: the uninterrupted path logs every finished turn, also
+        # one whose provider reported no usage, so a disconnect during the
+        # final write must not be the one case that loses the row.
+        if not logged and (finished or total_cost_usd or total_input_tokens or total_output_tokens):
+            _hand_to_loop(_log_streamed_turn(
+                engine,
+                provider=getattr(decision, "provider", None),
+                model=used_model or getattr(decision, "model", None),
+                input_tokens=total_input_tokens,
+                output_tokens=total_output_tokens,
+                cost_usd=total_cost_usd,
+                latency_ms=total_latency_ms,
+            ))
+
     try:
         from nvh.providers.base import Message
 
@@ -2623,7 +2829,8 @@ async def wizard_chat_stream(
             result = _deterministic_result(
                 turn, refusal, LOCAL_ONLY_FALLBACK_REASON, state=state, used_profile=prof.profile_name,
             )
-            await _persist_wizard_turn(
+            persisted = True  # before the write: a cancel during it must not store a second copy
+            await _persist_uninterrupted(
                 conversation_id, user_question=question, assistant_text=refusal,
                 metadata=turn.meta_for(result, streamed=True),
             )
@@ -2661,9 +2868,11 @@ async def wizard_chat_stream(
             )
 
             full_text = ""
+            streamed_text = ""
             native_raw: Any = None
             async for kind, payload in _filtered_token_stream(stream_ctx):
                 if kind == "token":
+                    streamed_text += payload
                     yield {"type": "token", "text": payload}
                 elif kind == "meter":
                     total_cost_usd += payload["cost_usd"]
@@ -2671,6 +2880,8 @@ async def wizard_chat_stream(
                     total_output_tokens += payload["output_tokens"]
                     if payload.get("model"):
                         used_model = payload["model"]
+                elif kind == "model":
+                    used_model = payload
                 elif kind == "tool_calls":
                     native_raw = payload
                 else:
@@ -2722,12 +2933,14 @@ async def wizard_chat_stream(
             cost_usd=total_cost_usd, tokens=total_input_tokens + total_output_tokens,
             routed_model=decision.model,
         )
-        await _persist_wizard_turn(
+        persisted = True  # before the write: a cancel during it must not store a second copy
+        finished = True
+        await _persist_uninterrupted(
             conversation_id,
             user_question=question,
             assistant_text=final_text,
             provider=decision.provider or "",
-            model=decision.model or "",
+            model=_answering_model(used_model, decision.model),
             metadata=turn.meta(
                 iterations=state.iterations,
                 tool_calls=state.pending_confirm,
@@ -2744,8 +2957,11 @@ async def wizard_chat_stream(
             latency_ms=total_latency_ms,
         )
         # One ledger row per streamed turn, written before ``done`` so a
-        # client that drops the connection after the answer cannot lose it.
-        await _log_streamed_turn(
+        # client that drops the connection after the answer cannot lose it;
+        # as its own task behind a shield, like the write above, so a
+        # disconnect during it neither loses the row nor logs it twice.
+        logged = True
+        ledger = _hand_to_loop(_log_streamed_turn(
             engine,
             provider=decision.provider,
             model=used_model or decision.model,
@@ -2753,12 +2969,14 @@ async def wizard_chat_stream(
             output_tokens=total_output_tokens,
             cost_usd=total_cost_usd,
             latency_ms=total_latency_ms,
-        )
+        ))
+        if ledger is not None:
+            await asyncio.shield(ledger)
         yield {
             "type": "done",
             "answer": final_text,
             "used_provider": decision.provider,
-            "used_model": decision.model,
+            "used_model": _answering_model(used_model, decision.model),
             "routing_reason": getattr(decision, "reason", None),
             "tool_calls": state.pending_confirm,
             "tool_results": state.tool_results,
@@ -2780,39 +2998,53 @@ async def wizard_chat_stream(
             "used_profile": prof.profile_name,
             "profile_reason": turn.profile_reason,
         }
+    except (asyncio.CancelledError, GeneratorExit):
+        _store_stopped_turn()
+        raise
     except Exception as exc:
         logger.info("wizard_chat_stream: LLM path failed (%s)", exc)
         if getattr(decision, "provider", None) == LOCAL_PROVIDER:
             # Same as the non-stream path: a stale positive probe must not
             # outlive the daemon.
             _reset_local_probe_cache()
-        # A later iteration failing must not swallow confirm-class calls an
-        # earlier one surfaced: the user still gets to decide on them.
-        if state.pending_confirm and not confirm_emitted:
-            yield {"type": "confirm_required", "tool_calls": list(state.pending_confirm)}
-        error = str(exc)[:300]
-        det = await _deterministic_fallback(question, home_dir=home_dir)
-        # Same envelope as the non-stream fallback: executed tools, refusals
-        # and round-trips travel with it; attributed to no specialist.
-        result = _deterministic_result(turn, det, error, state=state)
-        await _persist_wizard_turn(
-            conversation_id, user_question=question, assistant_text=det,
-            metadata=turn.meta_for(result, streamed=True),
-        )
-        if total_cost_usd or total_input_tokens or total_output_tokens:
-            # Iterations that completed before the failure were metered. The
-            # blocking path logs each completion as it returns, so the stream
-            # must not lose them on its error path either.
-            await _log_streamed_turn(
-                engine,
-                provider=getattr(decision, "provider", None),
-                model=used_model or getattr(decision, "model", None),
-                input_tokens=total_input_tokens,
-                output_tokens=total_output_tokens,
-                cost_usd=total_cost_usd,
-                latency_ms=total_latency_ms,
+        # An exception raised inside this handler is not caught by the
+        # sibling clause above, so a stop that lands on one of its awaits or
+        # yields is handled here, the same way.
+        try:
+            # A later iteration failing must not swallow confirm-class calls an
+            # earlier one surfaced: the user still gets to decide on them.
+            if state.pending_confirm and not confirm_emitted:
+                yield {"type": "confirm_required", "tool_calls": list(state.pending_confirm)}
+            error = str(exc)[:300]
+            det = await _deterministic_fallback(question, home_dir=home_dir)
+            # Same envelope as the non-stream fallback: executed tools, refusals
+            # and round-trips travel with it; attributed to no specialist.
+            result = _deterministic_result(turn, det, error, state=state)
+            persisted = True  # before the write: a cancel during it must not store a second copy
+            await _persist_uninterrupted(
+                conversation_id, user_question=question, assistant_text=det,
+                metadata=turn.meta_for(result, streamed=True),
             )
-        yield _error_event(result, error=error)
+            if total_cost_usd or total_input_tokens or total_output_tokens:
+                # Iterations that completed before the failure were metered. The
+                # blocking path logs each completion as it returns, so the stream
+                # must not lose them on its error path either.
+                logged = True
+                ledger = _hand_to_loop(_log_streamed_turn(
+                    engine,
+                    provider=getattr(decision, "provider", None),
+                    model=used_model or getattr(decision, "model", None),
+                    input_tokens=total_input_tokens,
+                    output_tokens=total_output_tokens,
+                    cost_usd=total_cost_usd,
+                    latency_ms=total_latency_ms,
+                ))
+                if ledger is not None:
+                    await asyncio.shield(ledger)
+            yield _error_event(result, error=error)
+        except (asyncio.CancelledError, GeneratorExit):
+            _store_stopped_turn()
+            raise
 
 
 async def _deterministic_fallback(question: str, *, home_dir: str | Path | None) -> str:

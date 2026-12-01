@@ -193,7 +193,7 @@ if [ -d "$NVH_REPO" ] && [ -d "$NVH_VENV" ]; then
         $PYTHON -m venv "$NVH_VENV"
         source "$NVH_VENV/bin/activate"
         pip install -q --upgrade pip 2>/dev/null
-        pip install -q -e "$NVH_REPO" 2>/dev/null
+        pip install -q -e "$NVH_REPO[serve,rag,mcp]" 2>/dev/null
     else
         source "$NVH_VENV/bin/activate"
         # A fallback tarball install has no Git metadata; reinstall its local
@@ -204,7 +204,7 @@ if [ -d "$NVH_REPO" ] && [ -d "$NVH_VENV" ]; then
                 exit 1
             fi
         fi
-        if ! pip install -q -e "$NVH_REPO"; then
+        if ! pip install -q -e "$NVH_REPO[serve,rag,mcp]"; then
             echo -e "${R}NVHive package update failed. Repair the Python environment and retry.${N}"
             exit 1
         fi
@@ -244,8 +244,12 @@ source "$NVH_VENV/bin/activate"
 pip install -q --upgrade pip 2>/dev/null
 
 # Install
+# Extras: serve (the API the WebUI and its file drop talk to), rag (pypdf, so
+# a dropped PDF is parsed instead of skipped) and mcp (the SDK behind `nvh mcp`
+# and the MCP client). No nvidia extra: a Mac has no NVIDIA driver for NVML to
+# query. voice stays out: it is large and outside `all` by design.
 echo -e "${B}Installing NVHive (~60s)...${N}"
-pip install -q -e "$NVH_REPO" 2>/dev/null || {
+pip install -q -e "$NVH_REPO[serve,rag,mcp]" 2>/dev/null || {
     echo -e "${R}Install failed. Check Python version (need 3.11+).${N}"
     exit 1
 }

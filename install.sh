@@ -1651,10 +1651,15 @@ env_python_path() {
     return 1
 }
 
+# Extras: serve and nvidia as before, plus rag (pypdf, so a PDF dropped in the
+# chat is parsed instead of skipped) and mcp (the SDK behind `nvh mcp` and the
+# MCP client). README promises both from this one command. voice stays out:
+# it is large and outside `all` by design. heal_venv and the fresh-install
+# path below spell the same list.
 install_nvhive_package() {
     local env_python
     env_python="$(env_python_path)" || env_python="$PYTHON"
-    "$env_python" -m pip install -q -e "$NVH_REPO[serve,nvidia]" 2>"$NVH_LOGS/pip-install.log"
+    "$env_python" -m pip install -q -e "$NVH_REPO[serve,nvidia,rag,mcp]" 2>"$NVH_LOGS/pip-install.log"
 }
 
 activate_nvh_python_env() {
@@ -1820,7 +1825,7 @@ heal_venv() {
     # fallback can take over.
     pip install -q --upgrade pip 2>/dev/null || true
     if [ -d "$NVH_REPO" ]; then
-        pip install -q -e "$NVH_REPO[serve,nvidia]" 2>"$NVH_LOGS/pip-install.log" || {
+        pip install -q -e "$NVH_REPO[serve,nvidia,rag,mcp]" 2>"$NVH_LOGS/pip-install.log" || {
             echo -e "${Y}Reinstall during venv heal failed. Log: $NVH_LOGS/pip-install.log${N}"
             return 1
         }
@@ -1934,13 +1939,13 @@ fi
 # Install
 echo -e "${B}Installing NVHive (~60s)...${N}"
 if [ "$USE_ACTIVE_ENV" = "true" ]; then
-    "$PYTHON" -m pip install -q -e "$NVH_REPO[serve,nvidia]" 2>"$NVH_LOGS/pip-install.log" || {
+    "$PYTHON" -m pip install -q -e "$NVH_REPO[serve,nvidia,rag,mcp]" 2>"$NVH_LOGS/pip-install.log" || {
         echo -e "${R}Install failed. Check Python version (need 3.11+).${N}"
         echo -e "${D}Log: $NVH_LOGS/pip-install.log${N}"
         exit 1
     }
 else
-    pip install -q -e "$NVH_REPO[serve,nvidia]" 2>"$NVH_LOGS/pip-install.log" || {
+    pip install -q -e "$NVH_REPO[serve,nvidia,rag,mcp]" 2>"$NVH_LOGS/pip-install.log" || {
         echo -e "${R}Install failed. Check Python version (need 3.11+).${N}"
         echo -e "${D}Log: $NVH_LOGS/pip-install.log${N}"
         exit 1
@@ -2110,7 +2115,8 @@ echo ""
 echo -e "  ${D}Install dir: $NVH_HOME/${N}"
 echo -e "  ${D}Config: $HIVE_CONFIG_HOME/config.yaml${N}"
 echo -e "  ${D}Activate: source $NVH_HOME/nvh-env.sh${N}"
-echo -e "  ${D}On reconnect: just type 'nvh'${N}"
+# Bare `nvh` is the terminal chat; it starts neither the API nor the WebUI.
+echo -e "  ${D}On reconnect: nvh services start --open  (starts the API and the WebUI again)${N}"
 echo -e "  ${D}Uninstall: bash $NVH_HOME/uninstall.sh${N}"
 echo -e "  ${D}Fresh reset: bash $NVH_HOME/uninstall.sh --purge -y${N}"
 echo ""

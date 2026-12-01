@@ -57,14 +57,23 @@ function stringMap(value: unknown): Record<string, string> {
 function budgetSession(value: unknown): BudgetSession | null {
   const s = record(value);
   if (!s) return null;
-  return {
+  const session: BudgetSession = {
     since: Number(s.since ?? 0),
     spend_usd: String(s.spend_usd ?? '0'),
-    cost_known: s.cost_known === true,
+    // `null` is the 0.47 server's "no pair counted yet": not a verdict, and
+    // above all not "unknown" — coerced to false it made every fresh tab
+    // read "cloud ≥ $0.0000 · cost unknown". Anything else that is not a
+    // real `true` stays false, as before.
+    cost_known: s.cost_known === true ? true : s.cost_known === null ? null : false,
     local_only: s.local_only === true,
     by_provider: stringMap(s.by_provider),
     unavailable: s.unavailable === true,
   };
+  // `pairs` (0.47) is what tells an idle tab from a tab whose only call
+  // failed locally; absent on an older API, so it is passed through only
+  // when the server sent a number.
+  if (typeof s.pairs === 'number' && Number.isFinite(s.pairs)) session.pairs = s.pairs;
+  return session;
 }
 
 function budgetPlatform(value: unknown): BudgetPlatform | null {

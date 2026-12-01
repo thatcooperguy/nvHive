@@ -106,18 +106,20 @@ def register_system_tools(registry: ToolRegistry) -> None:
 
     async def kill_process(pid: int = 0, name: str = "") -> str:
         """Kill a process by PID or name (user's processes only)."""
+        # Argument lists, never a shell: ``name`` comes from a model or from
+        # the user's sentence, and a quote in it must stay part of the name.
         if sys.platform == "win32":
             if pid:
-                proc = await asyncio.create_subprocess_shell(
-                    f"taskkill /PID {pid} /F",
+                proc = await asyncio.create_subprocess_exec(
+                    "taskkill", "/PID", str(pid), "/F",
                     stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
                 )
                 stdout, stderr = await proc.communicate()
                 out = stdout.decode() + stderr.decode()
                 return out.strip() or f"Killed PID {pid}"
             elif name:
-                proc = await asyncio.create_subprocess_shell(
-                    f'taskkill /IM "{name}" /F',
+                proc = await asyncio.create_subprocess_exec(
+                    "taskkill", "/IM", name, "/F",
                     stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
                 )
                 stdout, stderr = await proc.communicate()
@@ -134,8 +136,10 @@ def register_system_tools(registry: ToolRegistry) -> None:
                 except PermissionError:
                     return f"Permission denied for PID {pid} (not your process)"
             elif name:
-                proc = await asyncio.create_subprocess_shell(
-                    f"pkill -f '{name}' 2>&1",
+                # ``--`` ends pkill's options, so a name that starts with a
+                # dash is still the pattern.
+                proc = await asyncio.create_subprocess_exec(
+                    "pkill", "-f", "--", name,
                     stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
                 )
                 stdout, stderr = await proc.communicate()
@@ -811,33 +815,38 @@ def register_system_tools(registry: ToolRegistry) -> None:
         - macOS: osascript
         - Windows: PowerShell toast notification
         """
+        # The title and the message are data, never part of a command: they
+        # reach PowerShell through the child's environment, osascript and msg
+        # as arguments. They used to be pasted into the PowerShell script, a
+        # cmd line and an AppleScript, so a quote in the text ran what followed.
         if sys.platform == "win32":
-            # PowerShell toast via BurntToast or simple balloon via WScript
             script = (
-                f"[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, "
-                f"ContentType = WindowsRuntime] | Out-Null; "
-                f"$t = [Windows.UI.Notifications.ToastNotificationManager]"
-                f"::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02); "
-                f"$t.GetElementsByTagName('text')[0].AppendChild($t.CreateTextNode('{title}')) | Out-Null; "
-                f"$t.GetElementsByTagName('text')[1].AppendChild($t.CreateTextNode('{message}')) | Out-Null; "
-                f"$toast = [Windows.UI.Notifications.ToastNotification]::new($t); "
-                f"[Windows.UI.Notifications.ToastNotificationManager]"
-                f"::CreateToastNotifier('NVHive').Show($toast)"
+                "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, "
+                "ContentType = WindowsRuntime] | Out-Null; "
+                "$t = [Windows.UI.Notifications.ToastNotificationManager]"
+                "::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02); "
+                "$t.GetElementsByTagName('text')[0].AppendChild($t.CreateTextNode($env:NVH_NOTIFY_TITLE)) | Out-Null; "
+                "$t.GetElementsByTagName('text')[1].AppendChild($t.CreateTextNode($env:NVH_NOTIFY_MESSAGE)) | Out-Null; "
+                "$toast = [Windows.UI.Notifications.ToastNotification]::new($t); "
+                "[Windows.UI.Notifications.ToastNotificationManager]"
+                "::CreateToastNotifier('NVHive').Show($toast)"
             )
+            child_env = {**os.environ, "NVH_NOTIFY_TITLE": title, "NVH_NOTIFY_MESSAGE": message}
             try:
                 proc = await asyncio.create_subprocess_exec(
                     "powershell", "-NoProfile", "-Command", script,
                     stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+                    env=child_env,
                 )
                 await asyncio.wait_for(proc.wait(), timeout=5)
                 if proc.returncode == 0:
                     return f"Notification sent: {title}"
             except Exception:
                 pass
-            # Fallback: msg command (works in most Windows editions)
+            # Fallback: msg.exe (works in most Windows editions), as arguments.
             try:
-                proc = await asyncio.create_subprocess_shell(
-                    f'msg "%username%" "{title}: {message}"',
+                proc = await asyncio.create_subprocess_exec(
+                    "msg", os.environ.get("USERNAME") or "*", f"{title}: {message}",
                     stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
                 )
                 await asyncio.wait_for(proc.wait(), timeout=5)
@@ -847,9 +856,12 @@ def register_system_tools(registry: ToolRegistry) -> None:
 
         elif sys.platform == "darwin":
             try:
-                script = f'display notification "{message}" with title "{title}"'
                 proc = await asyncio.create_subprocess_exec(
-                    "osascript", "-e", script,
+                    "osascript",
+                    "-e", "on run argv",
+                    "-e", "display notification (item 2 of argv) with title (item 1 of argv)",
+                    "-e", "end run",
+                    "--", title, message,
                     stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
                 )
                 await proc.wait()
@@ -861,7 +873,7 @@ def register_system_tools(registry: ToolRegistry) -> None:
             # Linux
             try:
                 proc = await asyncio.create_subprocess_exec(
-                    "notify-send", title, message,
+                    "notify-send", "--", title, message,
                     stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
                 )
                 await proc.wait()

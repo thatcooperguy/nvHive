@@ -1,6 +1,6 @@
 'use client';
 
-import { Suspense, useEffect, useRef, useState, useCallback } from 'react';
+import { Suspense, useEffect, useReducer, useRef, useState, useCallback } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import Sidebar from '@/components/Sidebar';
@@ -24,6 +24,7 @@ import {
   deleteConversation,
   getConversation,
   getConversations,
+  getInstalledModels,
   getModels,
   getStudioModels,
   pinConversation,
@@ -32,8 +33,17 @@ import {
   renameConversation,
   streamCouncil,
 } from '@/lib/api';
+import { STREAM_IDLE_NOTE, STREAM_IDLE_TIMEOUT_MS, idleWaitMs, withIdleStop } from '@/lib/chatStream';
 import { advisorLabel, downloadMarkdown, exportConversationById, messageText } from '@/lib/exportConversation';
+import {
+  installedLocalCount,
+  mergeModelOptions,
+  modelRequest,
+  selectedModelId,
+  type ModelOption,
+} from '@/lib/modelChoice';
 import { useProviderHealth } from '@/lib/useProviderHealth';
+import { initialThreadKey, reduceThreadKey } from '@/lib/wizardThreadKey';
 import type {
   ChatMessage as ChatMessageType,
   ChatMode,
@@ -41,15 +51,6 @@ import type {
   MemberStreamState,
   WsCouncilStart,
 } from '@/lib/types';
-
-interface ModelOption {
-  model_id: string;
-  provider: string;
-  display_name: string;
-  is_local?: boolean;
-  cost_tier?: 'free' | 'low' | 'high';
-  supports_vision?: boolean;
-}
 
 function makeId(): string {
   return `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -210,7 +211,9 @@ function EmptyState({
     'Summarize this paper in plain English',
   ];
   const healthyProviders = providerHealth.filter(p => p.healthy);
-  const localModelCount = models.filter(m => m.is_local || m.provider === 'ollama').length;
+  // Counted from the list the picker shows (lib/modelChoice.ts): the local
+  // models that are on disk, whether or not a catalog names them.
+  const localModelCount = installedLocalCount(models);
   const selected = models.find(m => m.model_id === selectedModel);
   const defaultModel = selected?.display_name || selectedModel || 'Select model';
   const readiness = [
@@ -302,6 +305,12 @@ export default function ChatPage() {
   // Conversation state — the server (/v1/conversations) is the only store.
   const [conversations, setConversations] = useState<ConversationSummary[]>([]);
   const [activeConvId, setActiveConvId] = useState<string | null>(null);
+  // The Wizard thread's React key and the conversation it shows. The key
+  // changes when the user opens another thread or starts a clean one, and
+  // never when the mounted thread adopts the conversation it just created:
+  // that remount would abort the first answer mid-stream
+  // (lib/wizardThreadKey.ts).
+  const [wizardThread, dispatchWizardThread] = useReducer(reduceThreadKey, initialThreadKey);
   const [messages, setMessages] = useState<ChatMessageType[]>([]);
   // Ids minted locally when the API was unreachable at first message. Such a
   // thread lives only until the next "New Chat" (it is not in the server
@@ -311,17 +320,26 @@ export default function ChatPage() {
   // Input state
   const [inputValue, setInputValue] = useState('');
   const [mode, setMode] = useState<ChatMode>('wizard');
-  const [selectedModel, setSelectedModel] = useState('');
+  // The model the person picked for Ask; '' until they pick one.
+  const [pickedModel, setPickedModel] = useState('');
   const [models, setModels] = useState<ModelOption[]>([]);
   const [councilOptions, setCouncilOptions] = useState<CouncilOptions>(DEFAULT_COUNCIL_OPTIONS);
   // Live-polled provider health — updates every 30s so the "connected/
   // offline" split in the model picker stays accurate throughout the
   // session without a manual refresh.
   const { providers: providerHealth } = useProviderHealth();
+  // What the picker shows: the person's pick, which a default never replaces,
+  // or else an installed local model, then a cloud model whose provider is
+  // healthy (lib/modelChoice.ts). The default follows the health poll until
+  // the first question is asked with it (see handleSubmit).
+  const selectedModel = selectedModelId(pickedModel, models, providerHealth);
 
   // Streaming state
   const [streaming, setStreaming] = useState(false);
   const stopStreamRef = useRef<(() => void) | null>(null);
+  // When the open stream last delivered anything (a token, a council event),
+  // for the idle timeout below. Null while nothing that streams is open.
+  const streamActivityRef = useRef<number | null>(null);
 
   // Share / export toast
   const [shareToast, setShareToast] = useState(false);
@@ -366,9 +384,14 @@ export default function ChatPage() {
     const onConversationsChanged = () => {
       refreshConversations();
       // A new wizard thread writes its id to ?c=; follow it in the sidebar.
+      // `adopt` records the id without changing the thread's key, so the
+      // thread that is streaming its first answer stays mounted.
       if (mode === 'wizard') {
         const id = new URLSearchParams(window.location.search).get('c');
-        if (id) setActiveConvId(id);
+        if (id) {
+          setActiveConvId(id);
+          dispatchWizardThread({ type: 'adopt', id });
+        }
       }
     };
     window.addEventListener(CONVERSATIONS_CHANGED_EVENT, onConversationsChanged);
@@ -376,69 +399,26 @@ export default function ChatPage() {
   }, [refreshConversations, mode]);
 
   // Load models once on mount. Provider health is handled separately
-  // by useProviderHealth (polled every 30s).
+  // by useProviderHealth (polled every 30s). Three lists, merged by
+  // lib/modelChoice.ts: the capability catalog (cloud rows), the bundled
+  // local catalog, and what Ollama has on disk — a model pulled by hand is
+  // only in the last one. Each call may fail on its own; the list is built
+  // from whatever answered.
   useEffect(() => {
     let cancelled = false;
-    Promise.allSettled([getModels(), getStudioModels()])
-      .then(([catalogResult, studioResult]) => {
+    Promise.allSettled([getModels(), getStudioModels(), getInstalledModels()])
+      .then(([catalogResult, studioResult, installedResult]) => {
         if (cancelled) return;
-        const mapped = catalogResult.status === 'fulfilled'
-          ? catalogResult.value.models.map(m => ({
-              model_id: m.model_id,
-              provider: m.provider,
-              display_name: m.display_name,
-              is_local: m.provider === 'ollama' || m.provider === 'local',
-              cost_tier: m.input_cost_per_1m_tokens
-                ? (parseFloat(m.input_cost_per_1m_tokens) > 1 ? 'high' as const : 'low' as const)
-                : 'free' as const,
-              supports_vision: Boolean(m.supports_vision),
-            }))
-          : [];
-        const installedLocal = studioResult.status === 'fulfilled'
-          ? studioResult.value.models
-              .filter(m => m.installed)
-              .map(m => ({
-                model_id: m.install_target,
-                provider: 'ollama',
-                display_name: m.title || m.install_target,
-                is_local: true,
-                cost_tier: 'free' as const,
-                supports_vision: /vision|llava|minicpm|moondream|bakllava/i.test(m.install_target),
-              }))
-          : [];
-        const seen = new Set<string>();
-        const merged = [...installedLocal, ...mapped].filter(model => {
-          const key = `${model.provider}:${model.model_id}`;
-          if (seen.has(key)) return false;
-          seen.add(key);
-          return true;
-        });
-        setModels(merged);
+        setModels(mergeModelOptions({
+          catalog: catalogResult.status === 'fulfilled' ? catalogResult.value.models : [],
+          studio: studioResult.status === 'fulfilled' ? studioResult.value.models : [],
+          installed: installedResult.status === 'fulfilled' ? installedResult.value.models : [],
+        }));
       });
     return () => {
       cancelled = true;
     };
   }, []);
-
-  // Once both models and provider health are loaded, pick a sensible
-  // default: first model whose provider is currently reachable. This
-  // only runs while selectedModel is unset so we don't yank the user's
-  // choice when health polling tells us a different provider came
-  // back online.
-  useEffect(() => {
-    if (selectedModel) return;
-    if (models.length === 0) return;
-    if (providerHealth.length === 0) {
-      // Health not yet loaded — temporarily use the first model so the
-      // UI isn't blank. The next run of this effect (once health
-      // arrives) will upgrade the pick to a healthy one.
-      setSelectedModel(models[0].model_id);
-      return;
-    }
-    const healthyNames = new Set(providerHealth.filter(p => p.healthy).map(p => p.name));
-    const firstHealthy = models.find(m => healthyNames.has(m.provider) || m.is_local);
-    setSelectedModel((firstHealthy ?? models[0]).model_id);
-  }, [models, providerHealth, selectedModel]);
 
   // Scroll to bottom when messages change
   useEffect(() => {
@@ -530,6 +510,7 @@ export default function ChatPage() {
     resetCouncilState();
     // A wizard thread's id lives in the URL (`?c=`); a new chat drops it so
     // the remounted WizardThread starts clean.
+    dispatchWizardThread({ type: 'fresh' });
     if (typeof window !== 'undefined' && window.location.search) router.replace('/');
   }, [teardownStreams, resetCouncilState, router]);
 
@@ -539,6 +520,7 @@ export default function ChatPage() {
       // starts clean rather than showing a wizard thread as a chat.
       setActiveConvId(null);
       setMessages([]);
+      dispatchWizardThread({ type: 'fresh' });
       if (typeof window !== 'undefined' && window.location.search) router.replace('/');
     }
     setMode(newMode);
@@ -546,9 +528,11 @@ export default function ChatPage() {
   }, [mode, router]);
 
   // A wizard thread resumes in Wizard mode on this page: `?c=<id>` is what
-  // WizardThread reads, and a new id remounts it (see the `key` below).
+  // WizardThread reads, and opening a thread other than the one shown
+  // remounts it (see the `key` below).
   const openWizardThread = useCallback((id: string) => {
     setActiveConvId(id);
+    dispatchWizardThread({ type: 'open', id });
     setMessages([]);
     resetCouncilState();
     setRightPanelOpen(false);
@@ -617,8 +601,12 @@ export default function ChatPage() {
     if (activeConvId === id) {
       setActiveConvId(null);
       setMessages([]);
+      // The open thread is gone: the Wizard starts clean and the URL stops
+      // naming a conversation that no longer exists.
+      dispatchWizardThread({ type: 'fresh' });
+      if (typeof window !== 'undefined' && window.location.search) router.replace('/');
     }
-  }, [activeConvId]);
+  }, [activeConvId, router]);
 
   const handlePinConversation = useCallback((id: string) => {
     const nextPinned = !conversations.find(c => c.id === id)?.pinned;
@@ -671,15 +659,47 @@ export default function ChatPage() {
     updateLastMessage(msg => ({ ...msg, streaming: false }));
   }, [teardownStreams, updateLastMessage]);
 
-  // Safety: auto-reset streaming if stuck for more than 60 seconds
+  // Idle timeout for Ask and Convene: STREAM_IDLE_TIMEOUT_MS with nothing arriving ends
+  // the wait. (The rule this replaces stopped every answer 60 s after it
+  // began, however steadily it was still arriving.) What did arrive stays in
+  // the thread and a line under it says why the answer stopped; a council's
+  // panel stops reading as live.
+  const handleIdleStop = useCallback(() => {
+    teardownStreams();
+    setCouncilPhase(phase => (phase === 'idle' || phase === 'done' ? phase : 'error'));
+    const note: ChatMessageType = {
+      id: makeId(),
+      role: 'error',
+      content: STREAM_IDLE_NOTE,
+      timestamp: Date.now(),
+    };
+    setMessages(prev => withIdleStop(prev, note));
+  }, [teardownStreams]);
+
+  // The timer is not reset on every token. It sleeps until the earliest
+  // moment the stream could have been silent for the whole window, then
+  // looks at when the last token or event arrived and sleeps again if that
+  // was more recent (`idleWaitMs`, lib/chatStream.ts).
   useEffect(() => {
     if (!streaming) return;
-    const timer = setTimeout(() => {
-      console.warn('nvHive: streaming timeout — auto-resetting');
-      handleStop();
-    }, 60000);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const look = () => {
+      const last = streamActivityRef.current;
+      // Poll and a question with an image are one request each: nothing
+      // streams, so there is no silence to measure. They end when the
+      // request does, or with Stop.
+      if (last === null) return;
+      const wait = idleWaitMs(last, Date.now());
+      if (wait > 0) {
+        timer = setTimeout(look, wait);
+        return;
+      }
+      console.warn('nvHive: nothing arrived within the idle window — stopping the stream');
+      handleIdleStop();
+    };
+    timer = setTimeout(look, STREAM_IDLE_TIMEOUT_MS);
     return () => clearTimeout(timer);
-  }, [streaming, handleStop]);
+  }, [streaming, handleIdleStop]);
 
   const handleSubmit = useCallback(async (
     promptOverride?: string,
@@ -696,6 +716,10 @@ export default function ChatPage() {
         is_image: true,
       }));
     const hasImageAttachments = imageAttachments.length > 0;
+
+    // The model this turn goes to. A switch confirmed in the gate below
+    // applies to this turn as well as to the picker.
+    let turnModel = selectedModel;
 
     // Pre-flight health gate: in 'single' mode, if the user has a
     // specific model selected and its backing provider is currently
@@ -726,7 +750,10 @@ export default function ChatPage() {
           )) {
             return;
           }
-          if (firstHealthy) setSelectedModel(firstHealthy.model_id);
+          if (firstHealthy) {
+            turnModel = firstHealthy.model_id;
+            setPickedModel(firstHealthy.model_id);
+          }
         }
       }
     }
@@ -740,6 +767,12 @@ export default function ChatPage() {
     setMessages(prev => [...prev, userMsg]);
     setInputValue('');
     setStreaming(true);
+    // The idle timeout counts silence from here, then from each token or
+    // event (`alive`).
+    streamActivityRef.current = Date.now();
+    const alive = () => {
+      streamActivityRef.current = Date.now();
+    };
 
     // Ensure we have a conversation. Created server-side on the first
     // message; if the API is unreachable the thread stays in this tab.
@@ -767,6 +800,10 @@ export default function ChatPage() {
     };
 
     if (mode === 'single') {
+      // Asking with the default model makes it the person's model: from here
+      // the health poll no longer moves the picker to another one. Not while
+      // health is still unknown — that default is only a placeholder.
+      if (turnModel && providerHealth.length > 0) setPickedModel(turnModel);
       const assistantMsgId = makeId();
       const assistantMsg: ChatMessageType = {
         id: assistantMsgId,
@@ -779,10 +816,12 @@ export default function ChatPage() {
       setMessages(prev => [...prev, assistantMsg]);
 
       if (hasImageAttachments) {
-        // Vision requests go through the non-streaming endpoint.
+        // Vision requests go through the non-streaming endpoint: one
+        // request, so the idle timeout has nothing to watch.
+        streamActivityRef.current = null;
         try {
           const resp = await query(prompt, {
-            model: selectedModel || undefined,
+            ...modelRequest(models, turnModel),
             attachments: imageAttachments,
           });
           setStreaming(false);
@@ -810,8 +849,11 @@ export default function ChatPage() {
       }
 
       const stop = queryStream(
-        { prompt, stream: true, model: selectedModel || undefined },
+        // A local model is asked of Ollama by name (`modelRequest`); a cloud
+        // model goes out by id alone, as before.
+        { prompt, stream: true, ...modelRequest(models, turnModel) },
         (chunk) => {
+          alive();
           setMessages(prev =>
             prev.map(m => m.id === assistantMsgId ? { ...m, content: chunk.accumulated } : m)
           );
@@ -864,6 +906,7 @@ export default function ChatPage() {
         { prompt, ...councilRequestOptions(councilOptions) },
         {
           onStart: (data: WsCouncilStart) => {
+            alive();
             const order = data.members.map(m =>
               m.persona ? `${m.provider}:${m.persona}` : m.provider
             );
@@ -890,6 +933,7 @@ export default function ChatPage() {
             setCouncilPhase('streaming');
           },
           onMemberStart: (member) => {
+            alive();
             updateMemberStates(prev => ({
               ...prev,
               [member]: {
@@ -904,12 +948,14 @@ export default function ChatPage() {
             }));
           },
           onMemberChunk: (member, _delta, accumulated) => {
+            alive();
             updateMemberStates(prev => ({
               ...prev,
               [member]: { ...(prev[member] ?? { label: member, provider: member.split(':')[0], persona: '', tokens: 0, cost: '0', latency_ms: 0, elapsedMs: 0 }), accumulated, status: 'streaming' },
             }));
           },
           onMemberComplete: (member, content, tokens, cost, latency, costKnown) => {
+            alive();
             updateMemberStates(prev => ({
               ...prev,
               [member]: { ...(prev[member] ?? { label: member, provider: member.split(':')[0], persona: '', accumulated: '', elapsedMs: 0 }), status: 'complete', accumulated: content, tokens, cost, cost_known: costKnown, latency_ms: latency },
@@ -917,17 +963,20 @@ export default function ChatPage() {
             completedCostRef.current += parseFloat(cost) || 0;
           },
           onMemberFailed: (member, err) => {
+            alive();
             updateMemberStates(prev => ({
               ...prev,
               [member]: { ...(prev[member] ?? { label: member, provider: member.split(':')[0], persona: '', accumulated: '', tokens: 0, cost: '0', latency_ms: 0, elapsedMs: 0 }), status: 'failed', error: err },
             }));
           },
           onSynthesisStart: () => {
+            alive();
             setCouncilPhase('synthesis');
             setSynthesisStatus('streaming');
             synthesisContentRef.current = '';
           },
           onSynthesisChunk: (_delta, accumulated) => {
+            alive();
             synthesisContentRef.current = accumulated;
             setSynthesisContent(accumulated);
             // Update the main message with synthesis content as it streams
@@ -936,6 +985,7 @@ export default function ChatPage() {
             );
           },
           onSynthesisComplete: (content, _tokens, cost) => {
+            alive();
             synthesisContentRef.current = content;
             setSynthesisContent(content);
             setSynthesisStatus('complete');
@@ -1008,6 +1058,8 @@ export default function ChatPage() {
         timestamp: Date.now(),
       };
       setMessages(prev => [...prev, placeholderMsg]);
+      // One request, nothing streams: the idle timeout has nothing to watch.
+      streamActivityRef.current = null;
 
       try {
         const result = await compare(prompt);
@@ -1039,7 +1091,7 @@ export default function ChatPage() {
       }
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [inputValue, streaming, activeConvId, mode, selectedModel, councilOptions, persistMessage]);
+  }, [inputValue, streaming, activeConvId, mode, selectedModel, models, councilOptions, persistMessage]);
 
   // ─── Share / export conversation ─────────────────────────────────────────────
 
@@ -1077,7 +1129,7 @@ export default function ChatPage() {
   useEffect(() => {
     const handler = (e: Event) => {
       const { modelId } = (e as CustomEvent<{ modelId: string }>).detail;
-      if (modelId) setSelectedModel(modelId);
+      if (modelId) setPickedModel(modelId);
     };
     window.addEventListener('hive:switch-model', handler);
     return () => window.removeEventListener('hive:switch-model', handler);
@@ -1232,9 +1284,12 @@ export default function ChatPage() {
           <div className="flex flex-col flex-1 min-w-0 overflow-hidden">
             {mode === 'wizard' ? (
               /* One chat home (0.47 S2): the Wizard owns its thread, composer
-                 and cards; `?c=<id>` resumes a thread and a new id remounts it. */
+                 and cards; `?c=<id>` resumes a thread. The key is NOT the active
+                 conversation id: the thread creates its conversation on the
+                 first message, and a key that followed it would remount the
+                 thread while the first answer streams. */
               <Suspense fallback={null}>
-                <WizardThread key={activeConvId ?? 'new'} conversationParam="c" />
+                <WizardThread key={wizardThread.key} conversationParam="c" />
               </Suspense>
             ) : (
             <>
@@ -1285,7 +1340,7 @@ export default function ChatPage() {
               mode={mode}
               onModeChange={handleModeChange}
               selectedModel={selectedModel}
-              onModelChange={setSelectedModel}
+              onModelChange={setPickedModel}
               models={models}
               providerHealth={providerHealth}
               streaming={streaming}

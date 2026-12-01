@@ -209,7 +209,7 @@ def test_wizard_meta_keys_describe_the_tail_once_each() -> None:
 
     keys = [key for key, _ in chat_mod.WIZARD_META_KEYS]
     assert len(keys) == len(set(keys))
-    assert set(keys) == _LLM_KEYS | _DETERMINISTIC_KEYS | {"streamed"}
+    assert set(keys) == _LLM_KEYS | _DETERMINISTIC_KEYS | {"streamed", "stopped"}
     assert keys[:2] == ["source", "v"]
     docs = dict(chat_mod.WIZARD_META_KEYS)
     for key, doc in docs.items():
@@ -219,6 +219,8 @@ def test_wizard_meta_keys_describe_the_tail_once_each() -> None:
     for key in _DETERMINISTIC_KEYS - _ALWAYS_KEYS:
         assert docs[key].startswith("Deterministic turns only"), key
     assert docs["streamed"].startswith("Streamed turns only")
+    # 0.47.1: a turn the client stopped mid-stream is stored and marked.
+    assert docs["stopped"].startswith("Streamed turns only")
     for key in _ALWAYS_KEYS:
         assert not docs[key].startswith(_PRESENCE_PREFIXES), key
     assert chat_mod.WIZARD_META_VERSION == 1

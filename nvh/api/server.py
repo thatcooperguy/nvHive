@@ -22,7 +22,7 @@ import time
 import uuid
 from collections import defaultdict
 from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from functools import wraps
@@ -1217,8 +1217,13 @@ async def _build_prometheus_metrics() -> str:
 
 
 @app.get("/metrics", summary="Prometheus metrics endpoint")
-async def prometheus_metrics() -> Response:
-    """Return nvHive metrics in Prometheus text exposition format."""
+async def prometheus_metrics(_auth: None = Depends(require_auth)) -> Response:
+    """Return nvHive metrics in Prometheus text exposition format.
+
+    Behind ``require_auth`` like the rest: the body is usage data (queries,
+    tokens and cost per provider and model). A scraper of a keyed API sends
+    the key as a bearer token.
+    """
     body = await _build_prometheus_metrics()
     return Response(
         content=body,
@@ -1227,7 +1232,7 @@ async def prometheus_metrics() -> Response:
 
 
 @app.get("/v1/metrics", summary="Prometheus metrics endpoint (v1 alias)")
-async def prometheus_metrics_v1() -> Response:
+async def prometheus_metrics_v1(_auth: None = Depends(require_auth)) -> Response:
     """Alias for /metrics under the /v1/ prefix."""
     body = await _build_prometheus_metrics()
     return Response(
@@ -1332,7 +1337,7 @@ def _serialize_gpu_data() -> dict[str, Any]:
 
 
 @app.get("/v1/system/gpu", summary="Detect NVIDIA GPUs and return hardware info")
-async def system_gpu() -> dict[str, Any]:
+async def system_gpu(_auth: None = Depends(require_auth)) -> dict[str, Any]:
     """Return detected GPU hardware info. Returns empty GPU list gracefully when
     nvidia-smi is not available (CPU-only host).
 
@@ -1392,7 +1397,7 @@ def _serialize_recommendations() -> dict[str, Any]:
 
 
 @app.get("/v1/system/recommendations", summary="Model recommendations based on detected GPU")
-async def system_recommendations() -> dict[str, Any]:
+async def system_recommendations(_auth: None = Depends(require_auth)) -> dict[str, Any]:
     """Return Nemotron model recommendations and Ollama optimisation settings for
     the detected GPU. Safe to call on CPU-only hosts. GPU detection (and its
     nvidia-smi subprocesses) runs off the event loop."""
@@ -2234,6 +2239,28 @@ async def wizard_chat_endpoint(
     return _response_envelope(result)
 
 
+class _ClosingStreamingResponse(StreamingResponse):
+    """A streaming response that closes its body iterator when it stops sending.
+
+    Starlette leaves the iterator to the garbage collector. The Wizard's
+    stream stores a turn the client stopped from its close handler, so a
+    disconnect that landed while the generator was parked at a ``yield``
+    wrote the stopped turn only at some later collection. The close handler
+    does not await, so closing here completes inside a cancelled scope.
+    """
+
+    async def stream_response(self, send: Any) -> None:
+        try:
+            await super().stream_response(send)
+        finally:
+            close = getattr(self.body_iterator, "aclose", None)
+            if close is not None:
+                try:
+                    await close()
+                except Exception:  # noqa: BLE001 — closing must never mask the response's own outcome
+                    pass
+
+
 @app.post("/v1/wizard/chat/stream", summary="AI Wizard chat — Server-Sent Events stream")
 async def wizard_chat_stream_endpoint(
     request: WizardChatRequest,
@@ -2255,19 +2282,23 @@ async def wizard_chat_stream_endpoint(
 
     async def _event_source():
         try:
-            async for event in wizard_chat_stream(
+            # ``aclosing``: when this generator is closed, the Wizard's is
+            # closed with it at once, not whenever it is collected. Its close
+            # handler is what stores a turn the client stopped.
+            async with aclosing(wizard_chat_stream(
                 question,
                 history=history,
                 home_dir=request.home_dir,
                 conversation_id=request.conversation_id,
                 profile=request.profile,
                 max_iterations=request.max_iterations,
-            ):
-                if attachment_paths and isinstance(event, dict) and event.get("type") == "done":
-                    # The landed paths ride on `done`, so the client can keep
-                    # the attached-images line in its history for follow-ups.
-                    event = {**event, "attachment_paths": attachment_paths}
-                yield f"data: {json.dumps(event)}\n\n".encode()
+            )) as events:
+                async for event in events:
+                    if attachment_paths and isinstance(event, dict) and event.get("type") == "done":
+                        # The landed paths ride on `done`, so the client can keep
+                        # the attached-images line in its history for follow-ups.
+                        event = {**event, "attachment_paths": attachment_paths}
+                    yield f"data: {json.dumps(event)}\n\n".encode()
         except ResourcePaused as exc:
             yield f"data: {json.dumps({'type': 'error', **exc.as_dict()})}\n\n".encode()
         except Exception as exc:
@@ -2276,7 +2307,7 @@ async def wizard_chat_stream_endpoint(
             # something actionable instead of a torn-off connection.
             yield f"data: {json.dumps({'type': 'error', 'error': str(exc)[:300]})}\n\n".encode()
 
-    return StreamingResponse(
+    return _ClosingStreamingResponse(
         _event_source(),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
@@ -2334,9 +2365,30 @@ async def wizard_profiles_list(
     with — plus ``accent`` and ``background``: the core built-in avatar
     spec's two colours (``nvh.integrations.wizard.avatars``), ``""`` for a
     user profile, whose avatar is a file or URL with no colour on record.
+
+    A user profile with a portrait still has ``avatar: ""`` in its YAML:
+    Generate Portrait and Upload write a file under
+    ``agent-profiles/avatars/`` and nothing else. Such a row leaves here with
+    the avatar route's URL, so the portrait shows wherever the agent does.
     """
     from nvh.integrations.wizard.avatars import _BUILT_IN_AVATARS
-    from nvh.integrations.wizard.profiles import list_profiles
+    from nvh.integrations.wizard.profiles import _avatar_url_for, _profiles_dir, list_profiles
+    from nvh.integrations.workspace.storage import nvh_home
+
+    # The names that have a file under avatars/, from one pass over the
+    # folder. Which file types count stays ``resolve_avatar``'s decision:
+    # asking it per row re-reads every profile and the whole image each time,
+    # and a stray file it will not serve costs one 404 that the UI answers
+    # with the letter. ``avatars_dir()`` would create the folder, so it is
+    # not used. The avatar route reads only the process's own home, so a
+    # listing of some other home has no URL to offer.
+    with_portrait: set[str] = set()
+    if nvh_home(home_dir)[0] == nvh_home()[0]:
+        try:
+            saved = (_profiles_dir(home_dir) / "avatars").iterdir()
+            with_portrait = {entry.stem for entry in saved if entry.is_file()}
+        except OSError:
+            pass  # no avatars folder: nobody has saved a portrait yet
 
     profiles: list[dict[str, Any]] = []
     for profile in list_profiles(home_dir=home_dir):
@@ -2344,6 +2396,8 @@ async def wizard_profiles_list(
         spec = _BUILT_IN_AVATARS.get(profile.name)
         row["background"] = spec[0] if spec else ""
         row["accent"] = spec[1] if spec else ""
+        if not profile.built_in and not row["avatar"] and profile.name in with_portrait:
+            row["avatar"] = _avatar_url_for(profile.name)
         profiles.append(row)
     return _response_envelope({"profiles": profiles})
 
@@ -2400,8 +2454,9 @@ async def wizard_profiles_upsert(
     summary="Return the avatar image (SVG/PNG) for a profile",
 )
 async def wizard_profile_avatar(
+    request: Request,
     name: str = Path(..., description="Profile name"),
-    home_dir: str | None = None,
+    credentials: HTTPAuthorizationCredentials | None = Depends(_bearer_scheme),
 ) -> Response:
     """Resolve and return the avatar bytes for ``name``.
 
@@ -2410,20 +2465,41 @@ async def wizard_profile_avatar(
     ``NVH_HOME/agent-profiles/avatars/<name>.<ext>``. 404 when neither
     exists; callers should fall back to an initial-style placeholder.
 
-    Auth-free intentionally — avatars are cacheable presentation assets
-    with no PII, and gating them on Bearer creates layout flashes in the
-    chat surface every time the picker rerenders.
+    The WebUI loads this URL in ``<img>`` tags, which cannot send a header,
+    so the route carries no ``require_auth`` dependency and applies the rule
+    itself. In open mode nothing changes. On a keyed API a request without a
+    credential gets a stock SVG — a constant of the package, rendered without
+    reading the profile home — and a 401 for anything else: a saved avatar is
+    user content, served with the key like ``/v1/outputs/images``.
+
+    Only the process's own profile home is read. There is no ``home_dir``
+    parameter: it let any caller have ``<dir>/agent-profiles`` created and
+    every YAML in it parsed.
     """
+    from nvh.integrations.wizard.avatars import render_built_in_avatar
     from nvh.integrations.wizard.profiles import resolve_avatar
 
-    resolved = resolve_avatar(name, home_dir=home_dir)
+    try:
+        await require_auth(request, credentials)
+    except HTTPException:
+        svg = render_built_in_avatar(name)
+        if svg is None:
+            raise
+        return Response(
+            content=svg,
+            media_type="image/svg+xml",
+            headers={"Cache-Control": "public, max-age=300"},
+        )
+
+    resolved = resolve_avatar(name)
     if resolved is None:
         raise HTTPException(status_code=404, detail=f"No avatar for '{name}'")
     content_type, body = resolved
     return Response(
         content=body,
         media_type=content_type,
-        headers={"Cache-Control": "public, max-age=300"},
+        # A shared cache must not hand a keyed API's avatar to the next caller.
+        headers={"Cache-Control": f"{'private' if key_required() else 'public'}, max-age=300"},
     )
 
 
@@ -2735,7 +2811,14 @@ async def _privileged_network_refusal(http_request: Request) -> dict[str, Any] |
       trusts (``ALLOWED_ORIGINS`` / ``HIVE_CORS_ORIGINS``) is a DNS-rebound
       page talking to 127.0.0.1 under its own name — refused;
     - an ``Origin`` header outside the CORS allow-list is a cross-site page —
-      refused (CORS would hide the answer, not stop the request).
+      refused (CORS would hide the answer, not stop the request);
+    - open mode with no bind host on record (a bare ``uvicorn``, an
+      embedding) and a peer that is not this machine — refused, because
+      nothing else here looks at who connected;
+    - open mode and a forwarding header (``X-Forwarded-Host``,
+      ``X-Forwarded-For``, ``Forwarded``): the request was relayed, for
+      example by an exposed WebUI's ``/api/*`` rewrite, and a relayed request
+      looks exactly like a loopback one — refused.
     """
     bind_host = _api_bind_host()
     if bind_host and _bare_host(bind_host) not in _LOOPBACK_HOSTS and await _auth_open_mode():
@@ -2746,6 +2829,44 @@ async def _privileged_network_refusal(http_request: Request) -> dict[str, Any] |
                 f"privileged tools are refused: the API is bound to {bind_host} in open mode "
                 "(no HIVE_API_KEY), so anything on the network could approve for you. Set "
                 "HIVE_API_KEY, or bind to 127.0.0.1."
+            ),
+        }
+    if not bind_host and not _client_is_loopback(http_request) and await _auth_open_mode():
+        # A bare ``uvicorn nvh.api.server:app --host 0.0.0.0`` records no bind
+        # host, so the check above cannot fire; a client on the network that
+        # sends ``Host: 127.0.0.1`` then looked like this machine. Unknown is
+        # not treated as safe: with no bind host on record, the peer decides.
+        return {
+            "ok": False,
+            "refused": True,
+            "error": (
+                "privileged tools are refused: the address this API listens on is not on record "
+                "(it was not started by `nvh serve`) and the request did not come from this machine. "
+                "In open mode (no HIVE_API_KEY) only this machine may approve. Set HIVE_API_KEY, or "
+                "start the API with `nvh serve`."
+            ),
+        }
+    # Presence, not a non-empty value: the Next.js rewrite stamps
+    # ``x-forwarded-host`` with the request's Host, which is the empty string
+    # for an HTTP/1.0 request or an empty ``Host:`` line.
+    relayed = next(
+        (name for name in ("x-forwarded-host", "x-forwarded-for", "forwarded") if name in http_request.headers),
+        None,
+    )
+    if relayed and await _auth_open_mode():
+        # The WebUI's Next.js server rewrites /api/* to this API and stamps
+        # x-forwarded-host on what it relays, so an off-box client of an
+        # exposed WebUI arrives as a loopback peer under a loopback Host. The
+        # WebUI's own calls go to <host>:8000 directly, never through that
+        # rewrite, so the owner's browser does not carry the header. With a
+        # key the caller has proved itself and a reverse proxy is fine.
+        return {
+            "ok": False,
+            "refused": True,
+            "error": (
+                f"privileged tools are refused: the request came through a proxy ({relayed}) in open mode "
+                "(no HIVE_API_KEY), so it cannot be told from someone else on the network. Open the "
+                "WebUI on this machine, or set HIVE_API_KEY."
             ),
         }
     host = http_request.headers.get("host")
@@ -2766,6 +2887,31 @@ async def _privileged_network_refusal(http_request: Request) -> dict[str, Any] |
             "error": f"privileged tools are refused for Origin {origin!r}: not in the CORS allow-list",
         }
     return None
+
+
+def _client_is_loopback(http_request: Request) -> bool:
+    """Whether the request's peer is this machine: its address is in ``_LOOPBACK_HOSTS``.
+
+    :func:`_privileged_network_refusal` reads what the server was told (the
+    bind host, ``Host``, ``Origin``); this reads who connected, for a bind
+    host nobody recorded (a bare ``uvicorn``, an embedding). No peer on
+    record — a Unix socket — is not loopback: unknown is not treated as safe.
+    """
+    client = http_request.client
+    if client is None:
+        return False
+    host = _bare_host(client.host or "")
+    if host in _LOOPBACK_HOSTS:
+        return True
+    # The rest of 127.0.0.0/8 and the IPv4-mapped form a dual-stack socket
+    # reports (``::ffff:127.0.0.1``), which ``is_loopback`` alone calls False.
+    import ipaddress
+
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return (getattr(address, "ipv4_mapped", None) or address).is_loopback
 
 
 @app.post("/v1/wizard/tools/execute", summary="Execute an AI Wizard tool with safety enforcement")
@@ -4065,13 +4211,102 @@ async def analytics(_auth: None = Depends(require_auth)) -> dict[str, Any]:
 
 # -- /v1/smart — auto-detect intent and route appropriately -------------------
 
+# What ``/v1/smart`` runs unasked: tools that only look, and only at what the
+# caller could already see. Every other tool a detected action or the route's
+# agent loop reaches answers its confirmation card instead of running, because
+# nobody can be asked over HTTP. That covers the confirm-class tools and the
+# ones that are ``auto`` for a person at a terminal but act for whoever sent
+# the request: ``open`` and ``open_terminal`` (start a program, run a
+# command), ``notify`` (a desktop pop-up), the clipboard pair, ``get_env``
+# (the environment holds keys), ``http_request`` and ``web_fetch`` (reach
+# loopback and metadata services for the caller, and send out what they are
+# told to), ``search_files`` and ``list_files`` (their pattern is not held to
+# the workspace, so they read what ``read_file``'s guard refuses),
+# ``analyze_image`` and ``read_text_from_image`` (send any readable file to a
+# vision model, a cloud one when a key exists), the screenshots and
+# ``browser_navigate``. An allow-list, so a tool added later asks first until
+# someone decides it only looks. ``read_file`` stays: its guard keeps it
+# inside the working directory and away from key files. ``find_files`` and
+# ``disk_usage`` stay with their place held to the home folder
+# (:data:`_SMART_HOME_ONLY`).
+_SMART_RUNS_UNASKED = frozenset({
+    "disk_usage", "docker_ps", "find_files", "list_processes", "pip_list", "process_list",
+    "read_file", "system_info", "web_search",
+})
+
+
+# The two look-only tools that take a place to look, and the argument that
+# names it. Over ``/v1/smart`` they look under the home folder and nowhere
+# else: ``~`` is the only value a detected action sends, and in the route's
+# agent loop the caller's prompt chose the argument, so it listed any folder
+# on the machine and, on Windows, a UNC path made the server sign in to a
+# host the caller named.
+_SMART_HOME_ONLY = {"find_files": "directory", "disk_usage": "path"}
+
+
+def _held_to_home(tool: Any, argument: str) -> Any:
+    """``tool`` with ``argument`` held to ``~``; any other place is refused, not looked at.
+
+    The value is compared as text and never resolved: resolving a UNC path
+    is itself the network call this refuses.
+    """
+    import dataclasses
+    import functools
+
+    handler = tool.handler
+
+    @functools.wraps(handler)
+    async def held(**kwargs: Any) -> Any:
+        place = kwargs.get(argument)
+        if place is not None and str(place).strip() not in ("", "~"):
+            return (
+                f"Refused: over /v1/smart {tool.name} looks under the home folder (~) only. "
+                "Ask in the Wizard chat to look somewhere else."
+            )
+        return await handler(**{**kwargs, argument: "~"})
+
+    return dataclasses.replace(tool, handler=held)
+
+
+def _smart_registry(engine: Any) -> Any:
+    """The tool registry behind ``/v1/smart``, for its action branch and its agent loop.
+
+    ``enforce_confirmation`` makes ``execute`` hand back the card for anything
+    that is not ``auto``; here every ``auto`` tool outside
+    :data:`_SMART_RUNS_UNASKED` is re-registered as ``confirm``, so the card
+    (and, in the agent loop, ``Tool requires approval``) is the answer for it.
+    """
+    import dataclasses
+
+    from nvh.core.tools import ToolRegistry
+
+    tools = ToolRegistry(admission=engine.registry.admission, enforce_confirmation=True)
+    for tool in tools.list_tools():
+        if tool.safety_class == "auto" and tool.name not in _SMART_RUNS_UNASKED:
+            tools._tools[tool.name] = dataclasses.replace(tool, safety_class="confirm")
+        elif tool.name in _SMART_HOME_ONLY and tool.handler_style == "kwargs":
+            tools._tools[tool.name] = _held_to_home(tool, _SMART_HOME_ONLY[tool.name])
+        elif tool.name in _SMART_HOME_ONLY:
+            # A handler this wrapper cannot hold asks first instead.
+            tools._tools[tool.name] = dataclasses.replace(tool, safety_class="confirm")
+    return tools
+
+
 @app.post("/v1/smart", summary="Smart query — auto-detects actions, tasks, and questions")
 @_resource_pause_response
 async def smart_query(request: QueryRequest, _auth: None = Depends(require_auth)) -> Any:
     """Smart endpoint: detects if the prompt is an action, a multi-step task,
     or a question, and routes accordingly.
 
-    - Actions (open, install, etc.) → execute immediately via tools
+    - Actions (show processes, disk usage, etc.) → execute immediately via
+      tools, when the tool only looks (:data:`_SMART_RUNS_UNASKED`). An
+      action that changes the machine or acts on it for the caller (open a
+      program, a notification, the clipboard)
+      (delete, kill, install, move, download — any ``confirm`` or
+      ``privileged`` tool) is never run from here: this route cannot ask, so
+      it answers the registry's confirmation card (``needs_confirmation``,
+      ``tool``, ``arguments``, ``summary``) with ``success: false``, as the
+      agent loop below answers ``Tool requires approval``.
     - Tasks (setup X, take screenshot, etc.) → run agent loop
     - Questions → standard LLM query
     """
@@ -4083,9 +4318,21 @@ async def smart_query(request: QueryRequest, _auth: None = Depends(require_auth)
     action = detect_action(prompt)
     if action:
         try:
-            from nvh.core.tools import ToolRegistry
-            tools = ToolRegistry(admission=engine.registry.admission)
+            # Nobody can be asked here, so anything that is not a look-only
+            # tool comes back as its card instead of running (_smart_registry).
+            tools = _smart_registry(engine)
             result = await tools.execute(action.tool_name, action.arguments)
+            if result.get("needs_confirmation"):
+                return _response_envelope({
+                    **result,
+                    "type": "action",
+                    "action": action.tool_name,
+                    "output": (
+                        f"Tool requires approval: {action.tool_name}. Nothing was run: /v1/smart "
+                        "cannot ask first. Run it from the nvh terminal, which asks before it acts."
+                    ),
+                    "success": False,
+                })
             return _response_envelope({
                 "type": "action",
                 "action": action.tool_name,
@@ -4105,9 +4352,13 @@ async def smart_query(request: QueryRequest, _auth: None = Depends(require_auth)
     if _is_task_input(prompt):
         try:
             from nvh.core.agent_loop import run_agent_loop
+            # The same registry as the action branch: without it the loop's
+            # default registry let the model start programs, pop
+            # notifications and read the environment unasked.
             result = await run_agent_loop(
                 task=prompt,
                 engine=engine,
+                tools=_smart_registry(engine),
                 max_iterations=15,
             )
             return _response_envelope({
@@ -4581,12 +4832,51 @@ class CreateTokenRequest(BaseModel):
     scopes: str = "query,council,compare"
 
 
+_OPEN_MODE_REGISTRATION_REFUSAL = (
+    "Registration is refused: this API runs in open mode (no HIVE_API_KEY), where an account can "
+    "only be created from the machine nvHive runs on, with the API bound to 127.0.0.1. Register "
+    "from that machine at http://127.0.0.1 or http://localhost, or set HIVE_API_KEY and send it "
+    "with this request."
+)
+
+
 @app.post("/v1/auth/register", summary="Register a new user (first user becomes admin)", status_code=status.HTTP_201_CREATED)
-async def auth_register(request: RegisterRequest, req: Request) -> dict[str, Any]:
-    """Create a new user. The very first user automatically receives the admin role."""
+async def auth_register(
+    request: RegisterRequest,
+    req: Request,
+    caller: Any = Depends(require_auth),
+) -> dict[str, Any]:
+    """Create a new user. The very first user automatically receives the admin role.
+
+    Creating an account is an administrative act: ``require_auth`` admits a
+    user's token before it looks at ``HIVE_API_KEY``, so whoever may register
+    may use the API.
+
+    - Keyed API: the caller presents the key or an admin's token
+      (``require_auth`` answers 401 otherwise); another user's token is a 403.
+    - Open mode: nothing authenticates the caller, so the request must come
+      from this machine — a loopback peer that also passes the checks a
+      confirmed privileged call does (:func:`_privileged_network_refusal`:
+      loopback bind, loopback or CORS-trusted ``Host``, allowed ``Origin``) —
+      or carry an admin's token. Otherwise 403, naming the fix.
+
+    ``POST /v1/auth/login`` stays open: the password is its credential.
+    """
     from nvh.auth.auth import create_user, get_user_count
 
     _check_auth_rate_limit(req.client.host if req.client else "unknown")
+
+    if caller is not None:
+        # ``require_auth`` resolved a per-user token.
+        if getattr(caller, "role", None) != "admin":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Only an admin can register users: use an admin's token, or the API key if the server has one.",
+            )
+    elif not key_required() and (
+        not _client_is_loopback(req) or await _privileged_network_refusal(req) is not None
+    ):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=_OPEN_MODE_REGISTRATION_REFUSAL)
 
     try:
         count = await get_user_count()
@@ -4776,6 +5066,15 @@ async def _ollama_pull_stream(model: str) -> AsyncGenerator:
                         data = json.loads(line)
                     except json.JSONDecodeError:
                         continue
+
+                    # Ollama reports a failed pull in-band, at HTTP 200: a
+                    # last line carrying "error" (unknown tag, disk full, the
+                    # registry gave up). Sent on as progress it left the page
+                    # waiting under a bar that would never move again.
+                    if data.get("error"):
+                        payload = json.dumps({"error": str(data["error"])[:500]})
+                        yield f"event: error\ndata: {payload}\n\n".encode()
+                        return
 
                     ollama_status = data.get("status", "")
 
@@ -6730,6 +7029,10 @@ async def proxy_health():
 
     Returns provider availability, routing status, and supported virtual models
     so NemoClaw can verify this inference provider is alive and capable.
+
+    Open on purpose, like ``/v1/health``: the NemoClaw blueprint and
+    ``nvh nemoclaw --test`` poll it with no credential
+    (tests/test_api_proxy.py pins it).
     """
     engine = get_engine()
     enabled = engine.registry.list_enabled() if hasattr(engine.registry, "list_enabled") else []
@@ -7147,7 +7450,7 @@ async def integrations_connect_all(
     summary="Get quota and rate limit info for a provider",
     tags=["quota"],
 )
-async def get_provider_quota(provider_name: str):
+async def get_provider_quota(provider_name: str, _auth: None = Depends(require_auth)):
     """Return quota details, rate limits, reset times, and upgrade links."""
     from nvh.providers.quota_info import get_quota_info
 
@@ -7167,7 +7470,7 @@ async def get_provider_quota(provider_name: str):
     summary="Get quota info for all configured providers",
     tags=["quota"],
 )
-async def get_all_quotas():
+async def get_all_quotas(_auth: None = Depends(require_auth)):
     """Return quota details for every enabled provider."""
     from nvh.providers.quota_info import get_quota_info
 

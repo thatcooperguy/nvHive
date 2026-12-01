@@ -54,7 +54,9 @@ dependencies = [
 serve = [
     "fastapi>=0.100",
     "uvicorn[standard]>=0.20",
-    "passlib[bcrypt]>=1.7",
+    # Password hashing for users mode. nvh/auth/auth.py calls bcrypt itself:
+    # passlib 1.7.4 (its last release) cannot hash once bcrypt 5 is installed.
+    "bcrypt>=4.0",
     # Required by FastAPI's multipart form handling — used by the RAG
     # drag-drop upload endpoint and any future file-upload route.
     "python-multipart>=0.0.6",
@@ -177,8 +179,6 @@ filterwarnings = [
     "ignore::pytest.PytestUnhandledThreadExceptionWarning",
     # FastAPI upstream deprecation — they need to update to HTTP_422_UNPROCESSABLE_CONTENT.
     "ignore:'HTTP_422_UNPROCESSABLE_ENTITY' is deprecated:DeprecationWarning",
-    # passlib imports deprecated crypt module — upstream issue, fixed in newer passlib.
-    "ignore:'crypt' is deprecated:DeprecationWarning",
 ]
 
 [tool.coverage.run]

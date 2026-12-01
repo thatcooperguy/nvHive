@@ -1,6 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useState } from 'react';
+import { redactText } from '@/lib/redact';
 
 /**
  * DebugReportButton — fixed bottom-left button that opens a one-page
@@ -18,6 +19,11 @@ import { useCallback, useEffect, useState } from 'react';
  *
  * Visual design: monospace, high contrast, large enough text to read off a
  * phone photo, structured sections so a screenshot crop is still useful.
+ *
+ * Redaction: the route masks keys, tokens, passwords and the home directory
+ * before the payload leaves the server (lib/redact.ts). The one string added
+ * here, the page URL, goes through the same helper because `?hive_api_key=`
+ * is how a key can reach this page. The footer says so once.
  */
 
 interface LogTail {
@@ -168,7 +174,7 @@ export default function DebugReportButton() {
 
   useEffect(() => {
     if (typeof window !== 'undefined') {
-      setPageUrl(window.location.pathname + window.location.search);
+      setPageUrl(redactText(window.location.pathname + window.location.search));
     }
   }, [open]);
 
@@ -340,6 +346,10 @@ export default function DebugReportButton() {
             >
               Photograph the report or click <span style={{ color: '#76B900' }}>Copy</span> to share
               it. Press <span style={{ color: '#76B900' }}>Esc</span> or click outside to close.
+              <div className="mt-1">
+                API keys, tokens and passwords are masked as [redacted] and your home folder path
+                shows as ~. Everything else is as logged, so read it before you post it.
+              </div>
             </div>
           </div>
         </div>

@@ -6,13 +6,43 @@ import hashlib
 import secrets
 from datetime import UTC, datetime
 
-from passlib.context import CryptContext
+import bcrypt
 from sqlalchemy import func, select
 
 from nvh.auth.models import APIToken, User
 from nvh.storage.repository import get_session
 
-pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+
+class _BcryptContext:
+    """``hash`` / ``verify`` over the ``bcrypt`` package itself.
+
+    This used to be passlib's ``CryptContext``. passlib 1.7.4 (its last
+    release) cannot hash at all once bcrypt 5 is installed, which is what a
+    fresh install resolves: ``hash`` raised ``ValueError``, so registering
+    answered 409 and logging in 500. The stored format is unchanged
+    (``$2b$12$...``), so hashes passlib wrote still verify.
+
+    bcrypt reads at most 72 bytes of a password. passlib cut longer ones off
+    silently and bcrypt 5 refuses them; the cut is kept, so a long password
+    that worked before still does.
+    """
+
+    @staticmethod
+    def _bytes(password: str) -> bytes:
+        return password.encode("utf-8")[:72]
+
+    def hash(self, password: str) -> str:
+        return bcrypt.hashpw(self._bytes(password), bcrypt.gensalt()).decode("ascii")
+
+    def verify(self, password: str, hashed: str) -> bool:
+        try:
+            return bcrypt.checkpw(self._bytes(password), hashed.encode("ascii"))
+        except (ValueError, UnicodeEncodeError):
+            # Not a bcrypt hash (corrupt row, another scheme): no match, never a 500.
+            return False
+
+
+pwd_context = _BcryptContext()
 
 # Token prefix for easy identification
 _TOKEN_PREFIX = "hive_"
@@ -158,9 +188,16 @@ async def get_user_by_token(token: str) -> User | None:
         if api_token is None:
             return None
 
-        # Check expiry
-        if api_token.expires_at is not None and api_token.expires_at < datetime.now(UTC):
-            return None
+        # Check expiry. SQLite hands a stored timestamp back without its
+        # zone, and comparing that with an aware "now" raises TypeError: every
+        # request carrying a login token (the only kind with an expiry) was a
+        # 500. The column is written in UTC, so a naive value is UTC.
+        expires_at = api_token.expires_at
+        if expires_at is not None:
+            if expires_at.tzinfo is None:
+                expires_at = expires_at.replace(tzinfo=UTC)
+            if expires_at < datetime.now(UTC):
+                return None
 
         # Update last_used timestamp
         api_token.last_used = datetime.now(UTC)

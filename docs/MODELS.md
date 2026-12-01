@@ -16,8 +16,11 @@ lists every local model with its on-disk size and a **Remove** button.
 **Catalog** is the fit-ranked list for *your* GPU: each row carries a
 **fits GPU** / **tight fit** badge, the estimated download size, a
 **recommended** marker for the best first installs, and an **Install** button
-that streams live progress over server-sent events — the bar keeps moving if
-you navigate away and come back, and **Cancel** stops a pull mid-way.
+that streams live progress over server-sent events. Keep the tab open while it
+downloads: opening another nvHive page leaves the download running, but the
+progress bar is not there when you come back (the model appears under
+**Installed** once it finishes), and reloading or closing the tab stops the
+download, so the browser asks first. **Cancel** stops a pull mid-way.
 
 ```bash
 nvh models list            # installed models + a hint (fast, no catalog)
@@ -165,9 +168,14 @@ ComfyUI profiles follow their own ladder: `starter` on 8 GB, `edit` on 12 GB,
 
 ## The capability matrix
 
-Chat plus Wizard vision is installed on every GPU by default. Image, video and
-local speech generation are separate backends behind an opt-in, because they
-download tens of gigabytes.
+Chat is installed on every GPU by default. The Wizard can also look at an
+image out of the box where the tier's chat pick sees images (the **Sees
+images** column below: `gemma3:4b`, and `nemotron3:33b` from 40 GB up). On
+the other tiers the installer pulls only the chat model, so pull a vision
+model once (`nvh models pull qwen3-vl:8b`, or the smaller `moondream`) or add
+a cloud vision key; until then an attached image gets that hint instead of a
+description. Image, video and local speech generation are separate backends
+behind an opt-in, because they download tens of gigabytes.
 
 ### What is "Nemotron Omni", really?
 

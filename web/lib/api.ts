@@ -202,7 +202,7 @@ function migrateLegacyApiKey(): string | null {
   return null;
 }
 
-function getApiAuthHeaders(): Record<string, string> {
+export function getApiAuthHeaders(): Record<string, string> {
   if (typeof window === 'undefined') return {};
 
   try {
@@ -1626,7 +1626,10 @@ export function profileAvatarUrl(
   profile: { avatar?: string } | null | undefined,
 ): string | null {
   if (!profile?.avatar) return null;
-  if (profile.avatar.startsWith('http://') || profile.avatar.startsWith('https://')) {
+  // Already a complete URL: a remote image, or the preview of a file the
+  // person just picked (data:/blob:), which must not get the API base in
+  // front of it (the Create Agent upload preview never rendered).
+  if (/^(https?:|data:|blob:)/.test(profile.avatar)) {
     return profile.avatar;
   }
   const base = getApiBases()[0] ?? '';
@@ -2380,9 +2383,30 @@ export interface PullProgress {
   percent?: number | null;
 }
 
+// The count of open pull requests and the unload prompt it switches (pure,
+// Node-tested). Imported here, beside its one caller.
+import { PULL_ENDED_EARLY_MESSAGE, askBeforeUnload, openPullCounter } from './modelPulls';
+
+// Reloading or closing the tab ends a pull's request and with it the
+// download, so the tab asks first for as long as any pull is open. The
+// request outlives the Models page (opening another nvHive page leaves it
+// running), which is why the prompt is kept here and not in the page.
+const openPulls = openPullCounter({
+  arm: () => {
+    if (typeof window !== 'undefined') window.addEventListener('beforeunload', askBeforeUnload);
+  },
+  disarm: () => {
+    if (typeof window !== 'undefined') window.removeEventListener('beforeunload', askBeforeUnload);
+  },
+});
+
 /**
  * Stream an Ollama model pull. Parses the SSE the backend emits
  * (event: progress / complete / error). Returns an abort function.
+ *
+ * Unless the caller aborts it, a pull always ends in `onComplete` or
+ * `onError`: a stream that closes with neither event is reported as an
+ * error, so a row never waits on a download that is no longer running.
  */
 export function pullModelStream(
   model: string,
@@ -2394,6 +2418,7 @@ export function pullModelStream(
 ): () => void {
   const controller = new AbortController();
   const base = getApiBase();
+  const pullEnded = openPulls.opened();
   void (async () => {
     try {
       const res = await fetch(`${base}/v1/ollama/pull`, {
@@ -2409,6 +2434,8 @@ export function pullModelStream(
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
       let buffer = '';
+      // Set once the API has said how the pull ended.
+      let terminal = false;
       for (;;) {
         const { done, value } = await reader.read();
         if (done) break;
@@ -2430,15 +2457,27 @@ export function pullModelStream(
           } catch {
             continue;
           }
-          if (event === 'error') cb.onError?.(parsed.error ?? 'pull failed');
-          else if (event === 'complete') cb.onComplete?.(parsed.model ?? model);
-          else cb.onProgress?.(parsed);
+          if (event === 'error') {
+            terminal = true;
+            // Never an empty message: the row reads an empty one as no error.
+            cb.onError?.(parsed.error || 'pull failed');
+          } else if (event === 'complete') {
+            terminal = true;
+            cb.onComplete?.(parsed.model ?? model);
+          } else {
+            cb.onProgress?.(parsed);
+          }
         }
       }
+      // Cancel is the caller's own doing, however the browser ends the read.
+      if (!terminal && !controller.signal.aborted) cb.onError?.(PULL_ENDED_EARLY_MESSAGE);
     } catch (err) {
       if ((err as Error).name !== 'AbortError') {
         cb.onError?.(err instanceof Error ? err.message : String(err));
       }
+    } finally {
+      // Complete, error, Cancel or a dropped connection: the request is over.
+      pullEnded();
     }
   })();
   return () => controller.abort();

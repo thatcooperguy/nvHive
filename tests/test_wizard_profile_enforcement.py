@@ -2911,3 +2911,81 @@ def test_with_provider_pin_rules() -> None:
     local = ProfileOverrides(profile_name="l", local_only=True)
     assert _with_provider_pin(local, "groq", "t") is local
     assert _with_provider_pin(ProfileOverrides(), "groq", "t").provider == "groq"
+
+
+# ───────────────────────────────────────────────────────────────────────────
+# The reply names the model that answered
+# ───────────────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("served", "routed", "want"),
+    [
+        # Ollama stood an installed model in for a default that was never pulled.
+        ("gemma4:e4b", "ollama/nemotron3:33b", "ollama/gemma4:e4b"),
+        ("ollama/gemma4:e4b", "ollama/nemotron3:33b", "ollama/gemma4:e4b"),
+        # Same model, the provider's spelling: the catalog's spelling stands.
+        ("gemma4:e4b", "ollama/gemma4:e4b", "ollama/gemma4:e4b"),
+        ("llama-3.3-70b-versatile", "groq/llama-3.3-70b-versatile", "groq/llama-3.3-70b-versatile"),
+        ("models/gemini-2.0-flash", "gemini/gemini-2.0-flash", "gemini/gemini-2.0-flash"),
+        ("meta-llama/llama-3.1-70b-instruct", "openrouter/meta-llama/llama-3.1-70b-instruct",
+         "openrouter/meta-llama/llama-3.1-70b-instruct"),
+        ("meta/llama-3.3-70b-instruct", "nvidia_nim/meta/llama-3.3-70b-instruct",
+         "nvidia_nim/meta/llama-3.3-70b-instruct"),
+        # A dated snapshot is a different, more exact name: report it.
+        ("gpt-4o-2024-08-06", "gpt-4o", "gpt-4o-2024-08-06"),
+        # Another provider's route prefix is not this provider's answer.
+        ("ollama/x", "groq/default", "groq/default"),
+        # Nothing served, or nothing routed: unchanged.
+        ("", "ollama/x", "ollama/x"),
+        (None, "ollama/x", "ollama/x"),
+        ("ollama/x", "", ""),
+        (None, None, ""),
+    ],
+)
+def test_answering_model_reports_what_the_provider_served(served, routed, want) -> None:
+    from nvh.integrations.wizard.chat import _answering_model
+
+    assert _answering_model(served, routed) == want
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_reply_and_stored_row_name_the_installed_stand_in_not_the_routed_default(
+    tmp_path: Path, fake_registry, stream: bool,
+) -> None:
+    """The router names ``ollama/x``; Ollama has only ``gemma4:e4b`` installed and
+    serves that. The reply's ``used_model`` (the answer's footer) and the stored
+    conversation row both say ``ollama/gemma4:e4b`` — before, both named the
+    routed model, one the machine does not have."""
+    from nvh.integrations.wizard import chat as chat_mod
+    from nvh.providers.base import CompletionResponse, FinishReason, StreamChunk, Usage
+
+    usage = Usage(input_tokens=3, output_tokens=2, total_tokens=5)
+    if stream:
+        final = StreamChunk(
+            delta="", is_final=True, accumulated_content="ok", model="gemma4:e4b", provider="ollama",
+            usage=usage, cost_usd=Decimal("0"), finish_reason=FinishReason.STOP,
+        )
+        engine = _stream_engine([["ok", final]])
+    else:
+        engine = _complete_engine(["unused"])
+        engine.registry.get().complete = AsyncMock(return_value=CompletionResponse(
+            content="ok", model="gemma4:e4b", provider="ollama", usage=usage,
+            cost_usd=Decimal("0"), latency_ms=1, finish_reason=FinishReason.STOP,
+        ))
+
+    stored: list[dict[str, Any]] = []
+
+    async def fake_persist(conversation_id, **kw):
+        stored.append(kw)
+
+    with patch.object(chat_mod, "_persist_wizard_turn", fake_persist):
+        result, _events = await _run(engine, stream=stream, question="go", home_dir=tmp_path)
+
+    assert result is not None
+    assert (result["used_provider"], result["used_model"]) == ("ollama", "ollama/gemma4:e4b")
+    assert [row["model"] for row in stored] == ["ollama/gemma4:e4b"]
+    # The router's pick is still what was asked of the provider.
+    provider = engine.registry.get()
+    assert (provider.stream if stream else provider.complete).call_args.kwargs["model"] == "ollama/x"

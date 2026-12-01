@@ -30,6 +30,10 @@ from nvh.providers.base import (
 from nvh.providers.openai_compatible import _build_messages, _map_error
 from nvh.utils.ollama import ollama_base_url
 
+# How long one ``/api/tags`` answer is reused by ``OllamaProvider.served_model``
+# (a single Wizard turn resolves the served tag two or three times).
+_INSTALLED_NAMES_TTL_S = 5.0
+
 _AUTO_MODEL_CHOICES = {
     "auto",
     "auto-pick",
@@ -642,6 +646,65 @@ class OllamaProvider:
         self._model_ctx_limits[raw_model] = limit if limit and limit > 0 else None
         return self._model_ctx_limits[raw_model]
 
+    async def _installed_names(self) -> list[str] | None:
+        """The daemon's installed tags (``/api/tags``), or ``None`` when it did not answer.
+
+        Kept for a few seconds: one Wizard turn asks :meth:`supports_tools`
+        and then :meth:`complete` / :meth:`stream`, and each resolves the
+        served tag first.
+        """
+        cached = self.__dict__.get("_installed_names_cache")
+        now = time.monotonic()
+        if cached is not None and now - cached[0] < _INSTALLED_NAMES_TTL_S:
+            return cached[1]
+        try:
+            async with httpx.AsyncClient() as client:
+                resp = await client.get(f"{self._base_url.rstrip('/')}/api/tags", timeout=3)
+                resp.raise_for_status()
+                data = resp.json()
+            names = [
+                str(item.get("name", "")).strip()
+                for item in data.get("models", [])
+                if item.get("name")
+            ]
+        except Exception:
+            return None
+        self.__dict__["_installed_names_cache"] = (now, names)
+        return names
+
+    async def served_model(self, model: str | None = None, *, prefer_vision: bool = False) -> str:
+        """The tag that will answer a request for ``model`` (``ollama/``-prefixed).
+
+        ``model`` itself when the daemon has it. The installed stand-in
+        (:meth:`_installed_model_fallback`) when the request is "auto", or
+        names a tag that was never pulled: the router picks catalog rows and
+        does not know what is installed, so on a fresh machine it names
+        ``nemotron3:33b`` while the only chat model is whatever the installer
+        pulled.
+
+        Resolving first, instead of sending the missing tag and recovering
+        from the 404, is what lets the stand-in take ``tools``. The recovery
+        paths are text-only and :meth:`supports_tools` used to ask the daemon
+        about the missing tag (always "no"), so a model that renders tool
+        calls was taught the ``TOOL_CALL:`` text marker instead, which small
+        models follow only some of the time: they announce the tool and stop.
+
+        A daemon that does not answer, or one with no usable stand-in, leaves
+        the requested name unchanged; the 404 recovery is still there.
+        """
+        model_name = self._get_model(model)
+        if self._is_auto_model_selection(model):
+            installed = await self._installed_model_fallback("__auto__", prefer_vision=prefer_vision)
+            return installed or model_name
+        names = await self._installed_names()
+        if names is None:
+            return model_name
+        wanted = _canonical_tag(model_name.removeprefix("ollama/"))
+        if any(_canonical_tag(name) == wanted for name in names):
+            return model_name
+        installed = await self._installed_model_fallback(model_name, prefer_vision=prefer_vision)
+        return installed or model_name
+
     async def supports_tools(self, model: str | None = None) -> bool:
         """Does the daemon say ``model`` can take ``tools`` on ``/api/chat``?
 
@@ -650,8 +713,13 @@ class OllamaProvider:
         …). Cached per tag for the life of the instance; any failure — daemon
         down, old daemon without ``capabilities``, unknown tag — is ``False``
         so the caller falls back to the ``TOOL_CALL:`` text protocol.
+
+        The question is asked of the tag that will answer
+        (:meth:`served_model`): a routed default that was never pulled is
+        served by an installed stand-in, and it is the stand-in's template
+        that decides.
         """
-        raw_model = self._get_model(model).removeprefix("ollama/")
+        raw_model = (await self.served_model(model)).removeprefix("ollama/")
         cache = self.__dict__.setdefault("_tool_capable", {})
         if raw_model in cache:
             return cache[raw_model]
@@ -860,13 +928,10 @@ class OllamaProvider:
         msgs = _build_messages(messages, system_prompt)
         start = time.monotonic()
 
-        if auto_model:
-            installed = await self._installed_model_fallback(
-                "__auto__",
-                prefer_vision=prefer_vision,
-            )
-            if installed:
-                model_name = installed
+        # The tag that will answer: an "auto" request, or one for a tag that
+        # was never pulled, goes to the installed stand-in from the first
+        # attempt, so it can take ``tools`` (see ``served_model``).
+        model_name = await self.served_model(model, prefer_vision=prefer_vision)
 
         # Native function calling only where the daemon says the picked model
         # renders tool calls; otherwise ``tools`` is dropped and the caller's
@@ -1160,17 +1225,11 @@ class OllamaProvider:
         **kwargs: Any,
     ) -> AsyncIterator[StreamChunk]:
         prefer_vision = bool(kwargs.pop("prefer_vision", False))
-        auto_model = self._is_auto_model_selection(model)
-        model_name = self._get_model(model)
         msgs = _build_messages(messages, system_prompt)
 
-        if auto_model:
-            installed = await self._installed_model_fallback(
-                "__auto__",
-                prefer_vision=prefer_vision,
-            )
-            if installed:
-                model_name = installed
+        # Same resolution as ``complete``: the installed stand-in from the
+        # first attempt, so a stream can carry native tool calls too.
+        model_name = await self.served_model(model, prefer_vision=prefer_vision)
 
         # Same gate as ``complete``: native tools only where the daemon says
         # the model renders them; the fallback paths stay text-only.

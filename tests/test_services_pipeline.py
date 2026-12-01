@@ -15,6 +15,7 @@ we cover:
 from __future__ import annotations
 
 import json
+import os
 import socket
 import threading
 from contextlib import closing
@@ -781,3 +782,258 @@ def test_services_stop_with_ollama_flag_also_stops_ollama(
     assert services.OLLAMA_PORT in order
     # Ollama is stopped last (after WebUI + API).
     assert order[-1] == services.OLLAMA_PORT
+
+
+# ---------------------------------------------------------------------------
+# A WebUI bound to another interface is still found. `nvh webui --host
+# 192.168.1.20` binds in its own process, and NVH_WEBUI_HOST may be set in a
+# different shell. Probing only the address this shell would bind reported
+# such a WebUI as not running: `nvh services stop` left it up and `nvh
+# services start` put a second one beside it on 127.0.0.1. A running WebUI
+# now leaves a note saying where it answers. (conftest gives every test its
+# own NVH_HOME, so the notes written here never leave the test.)
+# ---------------------------------------------------------------------------
+
+LAN_HOST = "192.168.1.20"
+
+
+def _webui_answers_only_on(monkeypatch: pytest.MonkeyPatch, *hosts: str) -> list[tuple[int, str]]:
+    """Port 3000 accepts connections on ``hosts`` and nowhere else. Returns the probes made."""
+    seen: list[tuple[int, str]] = []
+
+    def fake_port_listening(port: int, host: str = "127.0.0.1", timeout: float = 0.5) -> bool:
+        seen.append((port, host))
+        return port == 3000 and host in hosts
+
+    monkeypatch.setattr(services, "port_listening", fake_port_listening)
+    return seen
+
+
+class TestWebuiBindNote:
+    def test_a_bind_that_loopback_cannot_reach_is_noted(self) -> None:
+        assert services.noted_webui_host(3000) is None
+
+        services.note_webui_bind(3000, LAN_HOST)
+
+        assert services.noted_webui_host(3000) == LAN_HOST
+        assert services.noted_webui_host(3001) is None  # one note per port
+
+    @pytest.mark.parametrize("bind_host", ["127.0.0.1", "0.0.0.0", "localhost"])
+    def test_a_bind_that_answers_on_loopback_writes_nothing_and_clears_a_stale_note(self, bind_host: str) -> None:
+        services.note_webui_bind(3000, bind_host)
+        # The default start leaves nothing new on disk.
+        assert not os.path.exists(os.path.dirname(services._webui_bind_note(3000)))
+
+        services.note_webui_bind(3000, LAN_HOST)
+        services.note_webui_bind(3000, bind_host)
+        assert services.noted_webui_host(3000) is None
+
+    def test_an_ipv6_wildcard_is_noted_where_it_answers(self) -> None:
+        services.note_webui_bind(3000, "::")
+
+        assert services.noted_webui_host(3000) == "::1"
+
+    def test_the_note_goes_when_its_webui_exits(self) -> None:
+        services.note_webui_bind(3000, LAN_HOST)
+        services.forget_webui_bind(3000, LAN_HOST)
+
+        assert services.noted_webui_host(3000) is None
+        services.forget_webui_bind(3000, LAN_HOST)  # already gone: no error
+
+    def test_a_note_another_webui_wrote_is_left_alone(self) -> None:
+        services.note_webui_bind(3000, LAN_HOST)
+
+        services.forget_webui_bind(3000, "127.0.0.1")  # a loopback WebUI on the same port exits
+        services.forget_webui_bind(3000, "10.0.0.7")
+
+        assert services.noted_webui_host(3000) == LAN_HOST
+
+    def test_the_note_lives_in_the_state_dir(self, tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("NVH_HOME", str(tmp_path / "home"))
+
+        services.note_webui_bind(8080, LAN_HOST)
+
+        note = tmp_path / "home" / "state" / "webui-8080.host"
+        assert note.read_text(encoding="utf-8") == LAN_HOST + "\n"
+
+    @pytest.mark.parametrize(
+        "content", [b"", b"  \n", b"http://evil.example/x\n", b"two hosts\n", b"host/../x\n", b"\xff\xfe\n"],
+    )
+    def test_only_something_shaped_like_a_host_is_read_back(self, content: bytes) -> None:
+        """The note goes on to a probe and into a URL the browser opens."""
+        path = services._webui_bind_note(3000)
+        os.makedirs(os.path.dirname(path))
+        with open(path, "wb") as fh:
+            fh.write(content)
+
+        assert services.noted_webui_host(3000) is None
+
+    def test_a_home_that_cannot_be_written_goes_without(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        def refuse(*args: Any, **kwargs: Any) -> None:
+            raise PermissionError("read-only home")
+
+        monkeypatch.setattr(services.os, "makedirs", refuse)
+
+        services.note_webui_bind(3000, LAN_HOST)  # must not raise
+
+        assert services.noted_webui_host(3000) is None
+
+
+def test_webui_listening_host_starts_where_this_shell_binds(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("NVH_WEBUI_HOST", raising=False)
+    monkeypatch.setattr(
+        services, "noted_webui_host", lambda port: pytest.fail("the first probe answered; no note is needed"),
+    )
+    seen = _webui_answers_only_on(monkeypatch, "127.0.0.1")
+
+    assert services.webui_listening_host(3000) == "127.0.0.1"
+    assert seen == [(3000, "127.0.0.1")]
+
+
+def test_webui_listening_host_finds_a_webui_on_another_interface(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`nvh webui --host 192.168.1.20` in another terminal; this shell has no NVH_WEBUI_HOST."""
+    monkeypatch.delenv("NVH_WEBUI_HOST", raising=False)
+    services.note_webui_bind(3000, LAN_HOST)
+    seen = _webui_answers_only_on(monkeypatch, LAN_HOST)
+
+    assert services.webui_listening_host(3000) == LAN_HOST
+    assert seen == [(3000, "127.0.0.1"), (3000, LAN_HOST)]
+
+
+def test_webui_listening_host_finds_a_loopback_webui_when_this_shell_points_elsewhere(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """NVH_WEBUI_HOST is set here, but the WebUI was started from a shell without it."""
+    monkeypatch.setenv("NVH_WEBUI_HOST", LAN_HOST)
+    seen = _webui_answers_only_on(monkeypatch, "127.0.0.1")
+
+    assert services.webui_listening_host(3000) == "127.0.0.1"
+    assert seen == [(3000, LAN_HOST), (3000, "127.0.0.1")]
+
+
+def test_webui_listening_host_does_not_believe_a_stale_note(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The WebUI that wrote the note was killed before it could remove it."""
+    monkeypatch.delenv("NVH_WEBUI_HOST", raising=False)
+    services.note_webui_bind(3000, LAN_HOST)
+    seen = _webui_answers_only_on(monkeypatch)
+
+    assert services.webui_listening_host(3000) is None
+    assert seen == [(3000, "127.0.0.1"), (3000, LAN_HOST)]
+
+
+def test_webui_listening_host_ignores_other_listeners_on_the_port(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A VPN or reverse proxy forwarding port 3000 from another interface is not a WebUI.
+
+    With the WebUI down, such a forwarder still accepts connections on its
+    own address. Counting it would make `nvh services start` report
+    "already listening" and never start the WebUI.
+    """
+    monkeypatch.delenv("NVH_WEBUI_HOST", raising=False)
+    seen = _webui_answers_only_on(monkeypatch, "100.64.0.7")
+
+    assert services.webui_listening_host(3000) is None
+    assert seen == [(3000, "127.0.0.1")]
+    assert services.snapshot(api_port=8000, webui_port=3000).webui.running is False
+
+
+@pytest.fixture()
+def webui_on_another_interface(monkeypatch: pytest.MonkeyPatch) -> list[tuple[int, str]]:
+    """A WebUI on 192.168.1.20:3000 only; nothing else is up and this shell has no NVH_WEBUI_HOST."""
+    monkeypatch.delenv("NVH_WEBUI_HOST", raising=False)
+    services.note_webui_bind(3000, LAN_HOST)
+    return _webui_answers_only_on(monkeypatch, LAN_HOST)
+
+
+def test_snapshot_reports_a_webui_bound_to_another_interface(webui_on_another_interface) -> None:
+    snap = services.snapshot(api_port=8000, webui_port=3000)
+
+    assert snap.webui.running is True and snap.webui.healthy is True
+    assert snap.webui.detail == "listening"
+    assert snap.api.running is False and snap.ollama.running is False
+
+
+def test_start_webui_does_not_put_a_second_webui_beside_one_on_another_interface(
+    webui_on_another_interface, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        services.subprocess, "Popen", lambda *a, **k: pytest.fail("a second `nvh webui` was spawned"),
+    )
+
+    assert services.start_webui(port=3000) == (True, "already listening")
+
+
+def test_restart_pipeline_kills_a_webui_bound_to_another_interface(
+    webui_on_another_interface, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    killed: list[int] = []
+    monkeypatch.setattr(services, "kill_stale_port", lambda port: killed.append(port))
+    monkeypatch.setattr(services, "kill_stale_api", lambda port=8000: killed.append(port))
+    monkeypatch.setattr(services.time, "sleep", lambda _: None)
+    monkeypatch.setattr(services, "start_pipeline", lambda **kwargs: services.StartResult())
+
+    services.restart_pipeline(open_browser=False)
+
+    assert killed == [3000]  # the API was not up, so only the WebUI is taken down
+
+
+def test_kill_stale_port_walks_proc_without_a_loopback_listener(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No fuser (a minimal cloud image) and a WebUI that does not answer on 127.0.0.1."""
+    def no_fuser(*args: Any, **kwargs: Any) -> Any:
+        raise FileNotFoundError("fuser")
+
+    terminated: list[list[int]] = []
+    monkeypatch.setattr(services.subprocess, "run", no_fuser)
+    monkeypatch.setattr(services.sys, "platform", "linux")
+    monkeypatch.setattr(services.time, "sleep", lambda _: None)
+    monkeypatch.setattr(services, "port_listening", lambda port, host="127.0.0.1", timeout=0.5: False)
+    monkeypatch.setattr(services, "pids_listening_on_port", lambda port: [4242] if port == 3000 else [])
+    monkeypatch.setattr(services, "_terminate_pids", lambda pids: terminated.append(list(pids)))
+
+    services.kill_stale_port(3000)
+
+    assert terminated == [[4242]]
+
+
+def test_services_stop_stops_a_webui_bound_to_another_interface(monkeypatch: pytest.MonkeyPatch) -> None:
+    from typer.testing import CliRunner
+
+    from nvh.cli import main as cli_main
+
+    monkeypatch.delenv("NVH_WEBUI_HOST", raising=False)
+    services.note_webui_bind(3000, LAN_HOST)
+    killed: list[int] = []
+    verified: list[str] = []
+
+    def fake_port_listening(port: int, host: str = "127.0.0.1", timeout: float = 0.5) -> bool:
+        if killed:
+            verified.append(host)
+        return port == 3000 and host == LAN_HOST and not killed
+
+    monkeypatch.setattr(services, "port_listening", fake_port_listening)
+    monkeypatch.setattr(services, "kill_stale_port", lambda port: killed.append(port))
+    monkeypatch.setattr(services, "kill_stale_api", lambda port=8000: pytest.fail("the API was not running"))
+
+    result = CliRunner().invoke(cli_main.services_app, ["stop"], env={"COLUMNS": "200"})
+
+    assert result.exit_code == 0, result.output
+    assert killed == [3000]
+    assert "WebUI on :3000 stopped" in result.output
+    assert "WebUI on :3000 was not running" not in result.output
+    # "stopped" was checked on the interface the WebUI had been found on.
+    assert verified[0] == LAN_HOST
+
+
+def test_services_stop_still_reports_a_webui_that_is_not_running(monkeypatch: pytest.MonkeyPatch) -> None:
+    from typer.testing import CliRunner
+
+    from nvh.cli import main as cli_main
+
+    monkeypatch.delenv("NVH_WEBUI_HOST", raising=False)
+    monkeypatch.setattr(services, "port_listening", lambda port, host="127.0.0.1", timeout=0.5: False)
+    monkeypatch.setattr(services, "kill_stale_port", lambda port: pytest.fail("nothing to stop"))
+    monkeypatch.setattr(services, "kill_stale_api", lambda port=8000: pytest.fail("nothing to stop"))
+
+    result = CliRunner().invoke(cli_main.services_app, ["stop"], env={"COLUMNS": "200"})
+
+    assert result.exit_code == 0, result.output
+    assert "WebUI on :3000 was not running" in result.output

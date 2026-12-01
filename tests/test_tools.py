@@ -581,7 +581,8 @@ class TestBuiltinToolHandlers:
     async def test_list_files_returns_matches(self):
         reg = ToolRegistry(workspace="/tmp/test_ws", include_system=False)
         fake_matches = ["/tmp/test_ws/a.py", "/tmp/test_ws/b.py"]
-        with patch("glob.glob", return_value=fake_matches):
+        # iglob: the tool stops at its cap instead of checking every match.
+        with patch("glob.iglob", return_value=iter(fake_matches)):
             result = await reg.execute("list_files", {"pattern": "*.py", "directory": "."})
 
         assert result.success is True
@@ -590,7 +591,7 @@ class TestBuiltinToolHandlers:
     @pytest.mark.asyncio
     async def test_search_files_no_matches(self):
         reg = ToolRegistry(workspace="/tmp/test_ws", include_system=False)
-        with patch("glob.glob", return_value=[]):
+        with patch("glob.iglob", return_value=iter([])):
             result = await reg.execute("search_files", {"query": "NOTFOUND"})
 
         assert result.success is True

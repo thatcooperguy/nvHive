@@ -270,8 +270,10 @@ set -u
 
 PORT="{port}"
 API_PORT="{api_port}"
-URL="http://localhost:${{PORT}}/setup"
-API_URL="http://localhost:${{API_PORT}}/v1/health"
+# The chat home (setup lives at /setup). 127.0.0.1, not localhost: the WebUI and
+# the API bind IPv4 loopback, and localhost can resolve to ::1 first.
+URL="http://127.0.0.1:${{PORT}}/"
+API_URL="http://127.0.0.1:${{API_PORT}}/v1/health"
 LOG_DIR="${{NVH_LOGS:-{storage.layout.logs_dir}}}"
 LOG="$LOG_DIR/desktop-launcher.log"
 mkdir -p "$LOG_DIR"
@@ -282,13 +284,11 @@ log() {{
 
 webui_ready() {{
   if command -v curl >/dev/null 2>&1; then
-    curl -fsS "http://localhost:${{PORT}}/setup" >/dev/null 2>&1 \
-      || curl -fsS "http://localhost:${{PORT}}/" >/dev/null 2>&1
+    curl -fsS "http://127.0.0.1:${{PORT}}/" >/dev/null 2>&1
     return $?
   fi
   if command -v wget >/dev/null 2>&1; then
-    wget -qO- "http://localhost:${{PORT}}/setup" >/dev/null 2>&1 \
-      || wget -qO- "http://localhost:${{PORT}}/" >/dev/null 2>&1
+    wget -qO- "http://127.0.0.1:${{PORT}}/" >/dev/null 2>&1
     return $?
   fi
   return 1

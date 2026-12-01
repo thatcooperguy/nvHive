@@ -233,13 +233,13 @@ if ((Test-Path $NVH_REPO) -and (Test-Path $NVH_VENV)) {
     if (Test-Path $venvPy) {
         Write-Blue "Existing install found — updating..."
         & $venvPy -m pip install -q --upgrade pip 2>$null
-        & $venvPy -m pip install -q -e "$NVH_REPO[serve,nvidia]" 2>$null
+        & $venvPy -m pip install -q -e "$NVH_REPO[serve,nvidia,rag,mcp]" 2>$null
     } else {
         Write-Yellow "Recreating venv..."
         Remove-Item -Recurse -Force $NVH_VENV -ErrorAction SilentlyContinue
         & $PYTHON -m venv $NVH_VENV
         & "$NVH_VENV\Scripts\pip" install -q --upgrade pip 2>$null
-        & "$NVH_VENV\Scripts\pip" install -q -e "$NVH_REPO[serve,nvidia]" 2>$null
+        & "$NVH_VENV\Scripts\pip" install -q -e "$NVH_REPO[serve,nvidia,rag,mcp]" 2>$null
     }
     if ($LASTEXITCODE -ne 0) {
         Write-Red "Install failed. Your saved workspace settings were not changed."
@@ -288,8 +288,11 @@ Write-Blue "Creating Python environment..."
 & "$NVH_VENV\Scripts\pip" install -q --upgrade pip 2>$null
 
 # Install
+# Extras: serve and nvidia as before, plus rag (pypdf, so a PDF dropped in the
+# chat is parsed instead of skipped) and mcp (the SDK behind `nvh mcp` and the
+# MCP client). voice stays out: it is large and outside `all` by design.
 Write-Blue "Installing NVHive (~60s)..."
-& "$NVH_VENV\Scripts\pip" install -q -e "$NVH_REPO[serve,nvidia]" 2>$null
+& "$NVH_VENV\Scripts\pip" install -q -e "$NVH_REPO[serve,nvidia,rag,mcp]" 2>$null
 if ($LASTEXITCODE -ne 0) {
     # On ARM64 with a native arm64 Python the usual cause is a dependency with
     # no win_arm64 wheel (tiktoken) that pip then tries to build without Rust.
@@ -302,7 +305,7 @@ if ($LASTEXITCODE -ne 0) {
             Remove-Item -Recurse -Force $NVH_VENV -ErrorAction SilentlyContinue
             & $fallbackPython -m venv $NVH_VENV
             & "$NVH_VENV\Scripts\pip" install -q --upgrade pip 2>$null
-            & "$NVH_VENV\Scripts\pip" install -q -e "$NVH_REPO[serve,nvidia]" 2>$null
+            & "$NVH_VENV\Scripts\pip" install -q -e "$NVH_REPO[serve,nvidia,rag,mcp]" 2>$null
             $retried = ($LASTEXITCODE -eq 0)
             if ($retried) { $PYTHON = $fallbackPython; $PYTHON_EMULATED = $true }
         } else {

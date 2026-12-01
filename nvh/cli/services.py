@@ -24,6 +24,7 @@ tune the gates, and how ``nvh services`` interacts with ``nvh webui``.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import shutil
@@ -46,6 +47,126 @@ WEBUI_PORT_DEFAULT = 3000
 
 OLLAMA_HEALTH_PATH = "/api/tags"
 API_HEALTH_PATH = "/v1/health"
+
+# The WebUI binds loopback unless the operator asks for more, like
+# ``nvh serve`` and ``nvh mcp``: its Next.js server proxies /api/* to the
+# API on this machine (web/next.config.js), so a wider bind hands an
+# open-mode API to the network.
+WEBUI_HOST_DEFAULT = "127.0.0.1"
+
+
+def webui_bind_host(explicit: str | None = None) -> str:
+    """The interface the WebUI binds: ``--host`` when given, else ``NVH_WEBUI_HOST``, else loopback.
+
+    ``localhost`` is read as 127.0.0.1: Node resolves the name to ::1 first
+    on Windows 11, and the probes below (like the API) are on IPv4 loopback.
+    """
+    host = (explicit or "").strip() or os.environ.get("NVH_WEBUI_HOST", "").strip() or WEBUI_HOST_DEFAULT
+    return WEBUI_HOST_DEFAULT if host.lower() == "localhost" else host
+
+
+def webui_local_host(bind_host: str | None = None) -> str:
+    """The address a probe or a browser on this machine reaches the WebUI at.
+
+    A wildcard bind answers on loopback, a specific interface only on
+    itself. Never ``localhost``: a server bound to 127.0.0.1 does not answer
+    on ::1, which is where that name can resolve first.
+    """
+    host = webui_bind_host(bind_host)
+    if host == "0.0.0.0":
+        return WEBUI_HOST_DEFAULT
+    if host == "::":
+        return "::1"
+    return host
+
+
+def webui_url(port: int, bind_host: str | None = None, *, alias: str | None = None) -> str:
+    """The WebUI's chat home as this machine opens it; setup lives under it at ``/setup``.
+
+    ``alias`` is a hosts-file name for 127.0.0.1 (``nvhive``), so it is used
+    only when the server answers there.
+    """
+    host = webui_local_host(bind_host)
+    if alias and host == WEBUI_HOST_DEFAULT:
+        host = alias
+    elif ":" in host:
+        host = f"[{host}]"
+    return f"http://{host}" if port == 80 else f"http://{host}:{port}"
+
+
+def webui_server_command(npm: str, *, dev: bool, host: str, port: int) -> list[str]:
+    """``npm run start|dev -- -H <host> -p <port>``.
+
+    The host is always passed: left to itself Next.js binds every interface.
+    """
+    return [npm, "run", "dev" if dev else "start", "--", "-H", host, "-p", str(port)]
+
+
+def webui_exposure_warning(bind_host: str, port: int) -> str | None:
+    """One line to print when the WebUI is bound beyond loopback; ``None`` on loopback."""
+    try:
+        if ipaddress.ip_address(bind_host).is_loopback:
+            return None
+    except ValueError:
+        pass  # a hostname: nothing here can vouch for where it points
+    return (
+        f"WebUI bound to {bind_host}: it proxies /api/* to the API on this machine, so anything "
+        f"on the network can reach an open-mode API (no HIVE_API_KEY) through port {port}. "
+        "Set HIVE_API_KEY first, or bind to 127.0.0.1."
+    )
+
+
+def _webui_bind_note(port: int) -> str:
+    """The state file in which a running ``nvh webui`` says where it answers on ``port``."""
+    from nvh.integrations.workspace.storage import storage_layout
+
+    layout = storage_layout()
+    state_dir = getattr(layout, "state_dir", None) or os.path.join(str(layout.home), "state")
+    return os.path.join(str(state_dir), f"webui-{port}.host")
+
+
+def note_webui_bind(port: int, bind_host: str) -> None:
+    """Leave a note saying where the WebUI on ``port`` answers, for ``nvh services`` in another shell.
+
+    ``--host`` exists only inside the ``nvh webui`` process and
+    ``NVH_WEBUI_HOST`` only in the shell that set it, so nothing else can
+    tell which interface a running WebUI took. Only a bind that does not
+    answer on IPv4 loopback needs the note; any other start clears a stale
+    one. Best-effort: a home that cannot be written goes without.
+    """
+    host = webui_local_host(bind_host)
+    try:
+        path = _webui_bind_note(port)
+        if host == WEBUI_HOST_DEFAULT:
+            if os.path.exists(path):
+                os.remove(path)
+            return
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(host + "\n")
+    except OSError:
+        pass
+
+
+def noted_webui_host(port: int) -> str | None:
+    """Where the note says the WebUI on ``port`` answers; ``None`` without a usable note."""
+    try:
+        with open(_webui_bind_note(port), encoding="utf-8") as fh:
+            host = fh.read(256).strip()
+    except (OSError, ValueError):
+        return None
+    # The note goes on to a probe and into a URL, so only something shaped
+    # like a host is taken from it.
+    return host if host and all(ch.isalnum() or ch in ".-:%" for ch in host) else None
+
+
+def forget_webui_bind(port: int, bind_host: str) -> None:
+    """Drop the note when that WebUI exits. A note a later WebUI wrote is left alone."""
+    try:
+        if noted_webui_host(port) == webui_local_host(bind_host):
+            os.remove(_webui_bind_note(port))
+    except OSError:
+        pass
 
 
 def _env_int(name: str, default: int) -> int:
@@ -176,11 +297,35 @@ def webui_port_listening(port: int = WEBUI_PORT_DEFAULT) -> tuple[bool, str]:
     A full HTTP GET on Next.js' ``/`` route would either hit the
     streaming homepage (slow) or 404 on a route that isn't yet built —
     neither is a good "is it up" signal. The port being LISTEN is the
-    de-facto contract.
+    de-facto contract. Probed where the WebUI binds (``webui_local_host``).
     """
-    if port_listening(port):
+    if port_listening(port, host=webui_local_host()):
         return True, "listening"
     return False, "no listener"
+
+
+def webui_listening_host(port: int = WEBUI_PORT_DEFAULT) -> str | None:
+    """The address on this machine where a WebUI answers on ``port``; ``None`` when none does.
+
+    ``nvh webui --host <interface>`` binds in its own process, and
+    ``NVH_WEBUI_HOST`` may be set in a different shell, so this shell's
+    setting alone cannot say where a running WebUI is. Status, stop, restart
+    and the start guard ask here. Tried in order: where this shell would
+    bind it, IPv4 loopback, then where the running WebUI's own note says it
+    is (``note_webui_bind``).
+
+    Deliberately not "any listener on this port, on any interface": a VPN
+    or reverse proxy that forwards the same port number to a loopback WebUI
+    holds exactly that while the WebUI is down.
+    """
+    candidates = dict.fromkeys((webui_local_host(), WEBUI_HOST_DEFAULT))
+    for host in candidates:
+        if port_listening(port, host=host):
+            return host
+    noted = noted_webui_host(port)
+    if noted and noted not in candidates and port_listening(port, host=noted):
+        return noted
+    return None
 
 
 def wizard_smoke_test(
@@ -466,8 +611,10 @@ def kill_stale_port(port: int) -> None:
                     pass
         except FileNotFoundError:
             pass
-    elif port_listening(port):
-        # fuser missing or ineffective — fall back to the /proc walk.
+    else:
+        # fuser missing or ineffective — fall back to the /proc walk. Not
+        # gated on a 127.0.0.1 probe: a WebUI bound to one interface
+        # (`nvh webui --host 192.168.1.20`) does not answer there.
         _terminate_pids(pids_listening_on_port(port))
     time.sleep(0.5)
 
@@ -557,7 +704,8 @@ def snapshot(
         api_ok = False
         api_detail = f"no listener on {api_port}"
 
-    webui_running = port_listening(webui_port)
+    # Wherever it answers, not only where this shell's NVH_WEBUI_HOST points.
+    webui_running = webui_listening_host(webui_port) is not None
     webui_ok = webui_running
     webui_detail = "listening" if webui_running else f"no listener on {webui_port}"
 
@@ -1000,8 +1148,11 @@ def start_webui(
     previous step, so we pass ``--no-api`` to keep the WebUI command from
     re-doing that work (and from auto-killing the API we just brought up
     if its health probe races). Returns when the WebUI port is listening.
+    The child reads ``NVH_WEBUI_HOST`` from the same environment, so it binds
+    where the wait below probes. The guard looks wider: a WebUI that is
+    already up on another interface must not get a second one beside it.
     """
-    if port_listening(port):
+    if webui_listening_host(port):
         return True, "already listening"
 
     log_path = None
@@ -1172,8 +1323,11 @@ def start_pipeline(
     # Only NOW open the browser. The "good and working state" contract:
     # the user sees the WebUI for the first time when every service is
     # already verified healthy AND the Wizard can actually answer.
+    # The chat home, not /setup: it carries the guided first run and links
+    # to Settings → Get started. Opened where the WebUI answers: one that
+    # was already running may be bound to another interface.
     if open_browser:
-        url = f"http://localhost:{webui_port}/setup"
+        url = webui_url(webui_port, webui_listening_host(webui_port))
         try:
             webbrowser.open(url)
         except Exception:
@@ -1197,7 +1351,7 @@ def restart_pipeline(
     """
     # Kill in reverse dependency order so the API isn't briefly orphaned
     # serving requests for a WebUI we're about to take down anyway.
-    if port_listening(webui_port):
+    if webui_listening_host(webui_port):
         kill_stale_port(webui_port)
     if port_listening(api_port):
         kill_stale_api(api_port)

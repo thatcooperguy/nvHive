@@ -138,7 +138,8 @@ written to the query ledger like the non-streamed ones, so `nvh budget` and
 `GET /v1/budget/status` count coding-tool traffic. The two rows differ in one
 column: a streamed call is logged as `mode: proxy`, a non-streamed call on the
 same route goes through `Engine.query` and is logged as `mode: simple` (the
-mode `nvh ask` writes), so `/metrics` and `nvh history` show proxy streams
+mode `nvh ask` writes), so `/metrics` (which needs the key on a keyed API) and
+`nvh history` show proxy streams
 under their own label while the budget totals sum both. A streamed call
 through an OpenAI-compatible provider asks for `stream_options.include_usage`
 whenever LiteLLM's parameter table says the route takes it (derived from
@@ -227,7 +228,7 @@ as the base URL instead (see [Standard paths](#standard-paths)).
 Coding tools attach nvHive's router and council as tools:
 
 ```bash
-pip install "nvhive[mcp]"
+pip install "nvhive[mcp]"                   # only for a plain pip install; the one-line installers include it
 claude mcp add nvhive -- nvhive-mcp          # Claude Code (console script)
 claude mcp add nvhive -- nvh mcp             # the same server via the CLI
 nvh mcp -t streamable-http --port 8080       # HTTP transport on 127.0.0.1 (this machine)
@@ -252,7 +253,8 @@ Typical prompts once registered: "use the nvhive council tool with cabinet
 credentials file locally". Simple questions route to free providers or the
 local GPU and only hard ones hit premium models.
 
-Troubleshooting: `pip install "nvhive[mcp]"` if the SDK is missing; `nvh setup`
+Troubleshooting: `pip install "nvhive[mcp]"` if the SDK is missing (a plain
+`pip install nvhive` or a release binary; the one-line installers include it); `nvh setup`
 if the server reports no advisors; `nvh mcp` by hand to see the banner;
 `nvh status` prints the installed `mcp` version. The `mcp` dependency is
 pinned `>=1.0,<3` and both SDK majors are supported — see [ROADMAP.md](ROADMAP.md).
@@ -265,7 +267,8 @@ client needs `--host 0.0.0.0` and something that authenticates in front of it
 External MCP tool servers plug into the AI Wizard, and their tools join its
 toolset next to the built-ins.
 
-1. `pip install "nvhive[mcp]"`.
+1. `pip install "nvhive[mcp]"` (already present after `install.sh`, `install.ps1` or
+   `install-mac.sh`).
 2. Create `$NVH_HOME/config/mcp-servers.json`. The `mcpServers` shape is
    Claude Desktop's, so existing configs paste straight in:
 

@@ -14,16 +14,18 @@ import AgentAvatar from '@/components/AgentAvatar';
 import { getInstallJobs, getInstalledModels, getWizardContext, type AgentProfileSchema, type InstalledModel } from '@/lib/api';
 import { FALLBACK_STARTERS, firstRunLines } from '@/lib/firstRun';
 import { sayMascotTip } from '@/lib/mascot';
+import { installedChatModels } from '@/lib/modelChoice';
 import type { InstallJob } from '@/lib/types';
 
 const FIRST_RUN_TIP_KEY = 'nvh.firstRun.tip';
 
-/** The first installed Ollama chat model (`GET /v1/ollama/models`), skipping
- * embedding models, or null. `GET /v1/models` is the cloud catalog and has no
- * local rows, so it cannot answer this. */
+/** The first installed Ollama chat model (`GET /v1/ollama/models`), or null.
+ * Embedding models are skipped by the rule Ask's picker uses
+ * (lib/modelChoice.ts) — also when one is all that is installed: it cannot
+ * answer, so the line must not call it ready. `GET /v1/models` is the cloud
+ * catalog and has no local rows, so it cannot answer this. */
 function firstLocalModel(models: InstalledModel[]): string | null {
-  const row = models.find(m => !/embed/i.test(m.name)) ?? models[0];
-  return row ? row.name : null;
+  return installedChatModels(models)[0]?.name ?? null;
 }
 
 /** A running pull job's model and size, from the install job list, or null. */

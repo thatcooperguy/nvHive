@@ -385,6 +385,136 @@ async def test_ollama_stream_delivers_tool_calls_on_the_final_chunk(monkeypatch)
     assert chunks[-1].tool_calls[0]["function"]["name"] == "read_file"
 
 
+# ───────────────────────────────────────────────────────────────────────────
+# Ollama: the tag that will answer decides the tool channel
+# ───────────────────────────────────────────────────────────────────────────
+
+
+class _TagsClient(_FakeClient):
+    """``_FakeClient`` plus ``GET /api/tags`` and a per-model ``/api/show`` table.
+
+    ``answers["/api/tags"]`` is the installed-tag list; ``answers["show"]``
+    maps a bare tag to its capabilities (a tag missing from it is a 404, as
+    the daemon answers for a model that was never pulled).
+    """
+
+    async def get(self, url: str, timeout: Any = None):
+        path = "/api/" + url.rsplit("/api/", 1)[1]
+        self._calls.append({"path": path, "json": None})
+        return _FakeResponse({"models": [{"name": n} for n in self._answers["/api/tags"]]})
+
+    async def post(self, url: str, json: dict[str, Any] | None = None, timeout: Any = None):
+        path = "/api/" + url.rsplit("/api/", 1)[1]
+        self._calls.append({"path": path, "json": json})
+        if path == "/api/show":
+            caps = self._answers["show"].get((json or {}).get("model"))
+            if caps is None:
+                raise RuntimeError("404 model not found")
+            return _FakeResponse({"capabilities": caps})
+        return _FakeResponse(self._answers[path])
+
+
+def _tags_daemon(monkeypatch, installed: list[str], show: dict[str, list[str]], chat: dict[str, Any] | None = None):
+    calls: list[dict[str, Any]] = []
+    answers: dict[str, Any] = {"/api/tags": installed, "show": show, "/api/chat": chat or {}}
+    monkeypatch.setattr(
+        "nvh.providers.ollama_provider.httpx.AsyncClient", lambda *a, **k: _TagsClient(answers, calls),
+    )
+    return calls
+
+
+@pytest.mark.asyncio
+async def test_ollama_served_model_is_the_installed_stand_in_for_a_tag_never_pulled(monkeypatch) -> None:
+    """The router names a catalog row; the machine has what the installer pulled."""
+    _tags_daemon(monkeypatch, ["nomic-embed-text:latest", "gemma4:e4b"], {})
+    provider = OllamaProvider()
+    # Never pulled -> the installed chat model (never the embedding model).
+    assert await provider.served_model("ollama/nemotron3:33b") == "ollama/gemma4:e4b"
+    assert await provider.served_model("gemma3:1b") == "ollama/gemma4:e4b"
+    # Installed -> itself, with or without the route prefix, and `x` is `x:latest`.
+    assert await provider.served_model("ollama/gemma4:e4b") == "ollama/gemma4:e4b"
+    assert await provider.served_model("gemma4:e4b") == "ollama/gemma4:e4b"
+    assert await provider.served_model("nomic-embed-text") == "ollama/nomic-embed-text"
+
+
+@pytest.mark.asyncio
+async def test_ollama_served_model_keeps_the_request_when_the_daemon_is_silent_or_empty(monkeypatch) -> None:
+    def boom(*a, **k):
+        raise RuntimeError("daemon down")
+
+    monkeypatch.setattr("nvh.providers.ollama_provider.httpx.AsyncClient", boom)
+    assert await OllamaProvider().served_model("ollama/nemotron3:33b") == "ollama/nemotron3:33b"
+    # Only a model that cannot chat is installed: no stand-in, the request stands
+    # (and the 404 it earns is the caller's error, as before).
+    _tags_daemon(monkeypatch, ["nomic-embed-text:latest"], {})
+    assert await OllamaProvider().served_model("ollama/nemotron3:33b") == "ollama/nemotron3:33b"
+
+
+@pytest.mark.asyncio
+async def test_ollama_supports_tools_asks_about_the_stand_in_not_the_missing_tag(monkeypatch) -> None:
+    """Before: `/api/show` for the missing tag was a 404 -> "no tools" -> the text
+    marker, although the model that then answered renders tool calls."""
+    calls = _tags_daemon(
+        monkeypatch, ["nomic-embed-text:latest", "gemma4:e4b"], {"gemma4:e4b": ["completion", "tools"]},
+    )
+    provider = OllamaProvider()
+    assert await provider.supports_tools("ollama/nemotron3:33b") is True
+    shows = [c["json"]["model"] for c in calls if c["path"] == "/api/show"]
+    assert shows == ["gemma4:e4b"]
+    # A stand-in that does not render tool calls is still "no".
+    _tags_daemon(monkeypatch, ["gemma3:4b"], {"gemma3:4b": ["completion"]})
+    assert await OllamaProvider().supports_tools("ollama/nemotron3:33b") is False
+
+
+@pytest.mark.asyncio
+async def test_ollama_complete_sends_tools_to_the_stand_in_on_the_first_attempt(monkeypatch) -> None:
+    """One `/api/chat`, to the installed model, carrying `tools`; the reply names
+    the model that answered. Before: the missing tag was tried first, its 404
+    recovered on a text-only path, and the tools were dropped."""
+    calls = _tags_daemon(
+        monkeypatch,
+        ["nomic-embed-text:latest", "gemma4:e4b"],
+        {"gemma4:e4b": ["completion", "tools"]},
+        chat={"message": {"role": "assistant", "content": "", "tool_calls": [
+            {"function": {"name": "read_file", "arguments": {"path": "a.py"}}},
+        ]}},
+    )
+    provider = OllamaProvider()
+    monkeypatch.setattr(provider, "_options", AsyncMock(return_value={}))
+    response = await provider.complete(
+        [Message(role="user", content="read a.py")], model="ollama/nemotron3:33b", tools=[READ_FILE_TOOL],
+    )
+    chats = [c["json"] for c in calls if c["path"] == "/api/chat"]
+    assert [c["model"] for c in chats] == ["gemma4:e4b"]
+    assert chats[0]["tools"] == [READ_FILE_TOOL]
+    assert response.model == "ollama/gemma4:e4b"
+    assert response.finish_reason == FinishReason.TOOL_CALLS
+    assert response.tool_calls[0]["function"]["name"] == "read_file"
+
+
+@pytest.mark.asyncio
+async def test_ollama_stream_sends_tools_to_the_stand_in(monkeypatch) -> None:
+    _tags_daemon(monkeypatch, ["gemma4:e4b"], {"gemma4:e4b": ["completion", "tools"]})
+    provider = OllamaProvider()
+    seen: dict[str, Any] = {}
+
+    async def fake_direct_stream(messages, model, temperature, max_tokens, *, tools=None):
+        seen.update(model=model, tools=tools)
+        from nvh.providers.base import StreamChunk
+        yield StreamChunk(delta="", is_final=True, accumulated_content="", model=model, provider="ollama",
+                          finish_reason=FinishReason.TOOL_CALLS,
+                          tool_calls=[{"id": "call_1", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}])
+
+    monkeypatch.setattr(provider, "_direct_stream", fake_direct_stream)
+    chunks = [
+        c async for c in provider.stream(
+            [Message(role="user", content="go")], model="ollama/nemotron3:33b", tools=[READ_FILE_TOOL],
+        )
+    ]
+    assert seen == {"model": "ollama/gemma4:e4b", "tools": [READ_FILE_TOOL]}
+    assert chunks[-1].model == "ollama/gemma4:e4b"
+
+
 def test_ollama_wire_tool_calls_shape() -> None:
     assert OllamaProvider._wire_tool_calls([{"function": {"name": "a", "arguments": {"x": 1}}}, {"nope": 1}]) == [
         {"id": "call_1", "type": "function", "function": {"name": "a", "arguments": '{"x": 1}'}},

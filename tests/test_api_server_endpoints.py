@@ -494,12 +494,24 @@ class TestCouncilNoMembers:
 
 class TestAuthUserFlow:
     def test_create_user_and_login(self, client):
-        # Register
-        r = client.post("/v1/auth/register", json={
+        # Register. In open mode an account may only be created from this
+        # machine (0.47.1), so the request comes from a loopback client; the
+        # shared `client` fixture (a TestClient peer named "testclient") is
+        # kept for its engine setup. tests/test_auth_login_token.py covers
+        # the whole register -> login -> token path.
+        local = TestClient(
+            app, raise_server_exceptions=False,
+            base_url="http://127.0.0.1:8000", client=("127.0.0.1", 50000),
+        )
+        r = local.post("/v1/auth/register", json={
             "username": "testuser1",
             "password": "password123",
         })
         assert r.status_code in (201, 409, 429)  # 409 if exists, 429 rate limit
+        # From anywhere else an open-mode registration is refused.
+        assert client.post("/v1/auth/register", json={
+            "username": "testuser2", "password": "password123",
+        }).status_code in (403, 429)
 
     def test_auth_me_without_token(self, client):
         r = client.get("/v1/auth/me")

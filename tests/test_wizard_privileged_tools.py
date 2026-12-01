@@ -216,10 +216,12 @@ async def _approve(reg: WizardToolRegistry, name: str, arguments: dict[str, Any]
 
 
 def _loopback_client() -> TestClient:
-    """A client whose requests carry a loopback ``Host`` (the default ``testserver`` is not one)."""
+    """A client on this machine: a loopback ``Host`` (the default ``testserver`` is not one)
+    and a loopback peer (the default ``testclient`` is not one either, and with no
+    bind host on record the peer is what the privileged check goes by)."""
     from nvh.api.server import app
 
-    return TestClient(app, base_url="http://127.0.0.1:8000")
+    return TestClient(app, base_url="http://127.0.0.1:8000", client=("127.0.0.1", 50000))
 
 
 @pytest.fixture()

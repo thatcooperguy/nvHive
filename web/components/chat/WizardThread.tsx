@@ -50,6 +50,18 @@
  * streams, `agentProfile` is only the general-Wizard placeholder
  * (`attributionPending`), so nothing in the bubble may pin a refusal on it.
  *
+ * Stop: while a turn streams, the Send button is Stop and Esc does the same.
+ * It aborts the request, keeps what streamed in the bubble and puts a muted
+ * "Stopped." line under it (`withStoppedTurn`, lib/chatStream.ts). An abort —
+ * this one, a re-send, leaving the page — is never shown as an error. The
+ * server stores a turn the client ended, marked `stopped`, from a task of
+ * its own: a reload shows it as it was (`reloadedStoppedTurn`), and the
+ * sidebar is refreshed a moment after an abort rather than at once.
+ *
+ * Deep links (`?starter=`, `?issue=`, `?profile=`) are acted on once and then
+ * taken out of the URL (lib/wizardDeepLink.ts), so a reload resumes the
+ * thread (`?c=`) instead of sending the starter again.
+ *
  * The view components live beside this file in components/chat/:
  * MessageBlock (one bubble: header, trace, sources, footer, status dot and
  * the tool cards), ToolCard (one proposed tool — Run / Skip / hand-off),
@@ -65,6 +77,7 @@ import AgentProfilePicker from '@/components/AgentProfilePicker';
 import CreateAgentModal from '@/components/CreateAgentModal';
 import ReadAloudToggle, { useReadAloud } from '@/components/ReadAloudToggle';
 import VoiceButton from '@/components/VoiceButton';
+import { useUIShell } from '@/components/UIShellProvider';
 import {
   AUTO_PROFILE,
   GENERAL_PROFILE,
@@ -141,8 +154,19 @@ import {
   sayMascotTip,
   setMascotState,
 } from '@/lib/mascot';
+import {
+  STOPPED_TURN_REFRESH_DELAY_MS,
+  escBelongsElsewhere,
+  isCarriedClick,
+  isRepeatClick,
+  isStreamAbort,
+  mascotStateAfterAbort,
+  reloadedStoppedTurn,
+  withStoppedTurn,
+} from '@/lib/chatStream';
 import { costKnownFlag, costNumber } from '@/lib/cost';
 import { transcriptInsertion } from '@/lib/voice';
+import { WIZARD_PROFILE_PARAMS, WIZARD_STARTER_PARAMS, withoutDeepLinkParams } from '@/lib/wizardDeepLink';
 import { metaNumber, parseWizardMeta } from '@/lib/wizardMeta';
 import EmptyState from './EmptyState';
 import MessageBlock from './MessageBlock';
@@ -278,6 +302,48 @@ function metaDeferredToolCalls(meta: Record<string, unknown> | null): WizardDefe
   return out.length > 0 ? out : undefined;
 }
 
+/**
+ * Take one-shot deep-link parameters out of the address bar once the thread
+ * has acted on them (lib/wizardDeepLink.ts), so a reload or a remount does
+ * not act on them again. replaceState, as where `send` stamps `?c=`: no
+ * navigation, and the conversation parameter stays where it is.
+ */
+function consumeDeepLinkParams(names: readonly string[]): void {
+  if (typeof window === 'undefined') return;
+  const next = withoutDeepLinkParams(window.location.href, names);
+  if (next) window.history.replaceState(null, '', next);
+}
+
+/**
+ * Guards on the Stop button. Stop takes Send's place under the pointer the
+ * moment a turn starts, so the second click of a double-click on Send lands
+ * on Stop and would end the turn the first click began. A press or click the
+ * browser counts as a repeat (`isRepeatClick`, lib/chatStream.ts) is turned
+ * away; a single click and the keyboard pass.
+ *
+ * The press is refused its default, which is to take the focus: left on
+ * Stop, the focus would let the next Space or Enter end the answer. The
+ * click is stopped in the capture phase, before the button's own `onClick`.
+ */
+function refuseRepeatPress(event: React.MouseEvent): void {
+  if (isRepeatClick(event.detail)) event.preventDefault();
+}
+
+function dropRepeatClick(event: React.MouseEvent): void {
+  if (isRepeatClick(event.detail)) event.stopPropagation();
+}
+
+/** Send's guard: no click carried over from Stop sends the draft. */
+function dropCarriedClick(event: React.MouseEvent): void {
+  if (isCarriedClick(event.detail)) event.stopPropagation();
+}
+
+/** And its press does not take the focus: left on Send, the next Space or
+ * Enter would send the draft the dropped click did not. */
+function refuseCarriedPress(event: React.MouseEvent): void {
+  if (isCarriedClick(event.detail)) event.preventDefault();
+}
+
 export default function WizardThread({
   conversationParam = 'conversation',
 }: {
@@ -344,8 +410,44 @@ export default function WizardThread({
   // turn so the user can dial the Wizard's chattiness per question.
   const [maxIterations, setMaxIterations] = useState<number>(3);
   const scrollRef = useRef<HTMLDivElement>(null);
-  // Abort any in-flight stream when the user re-sends or unmounts.
+  // Abort any in-flight stream when the user re-sends, stops it or unmounts.
   const abortRef = useRef<AbortController | null>(null);
+  // The stream the user stopped (the Stop button or Esc). `send` compares it
+  // with its own controller: a stop keeps the partial answer and says so;
+  // every other abort — a re-send, /clear, a resumed thread, leaving the
+  // page — stays silent.
+  const stoppedRef = useRef<AbortController | null>(null);
+  const stopAnswer = useCallback(() => {
+    const controller = abortRef.current;
+    if (!controller) return;
+    stoppedRef.current = controller;
+    controller.abort();
+  }, []);
+  // Leaving the thread (New Chat, another mode, another page) ends the answer
+  // that is streaming: nobody is left to read it, and the server stops
+  // generating once the connection drops.
+  useEffect(() => () => {
+    abortRef.current?.abort();
+  }, []);
+  // Esc stops the answer too — only while one is streaming, and not while a
+  // dialog is open (the command palette, the shortcut list, the agent form):
+  // there Esc closes the dialog.
+  const { modal } = useUIShell();
+  useEffect(() => {
+    if (!sending) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing) return;
+      if (modal !== 'none' || creatingAgent) return;
+      // Nor when Esc was meant for something the shell does not track: the
+      // debug report (a dialog of its own) or a field that takes Esc for
+      // itself — the sidebar's rename box cancels on it, its search box
+      // clears. None of them marks the event, so the page is asked.
+      if (escBelongsElsewhere(event.target, composerRef.current, document)) return;
+      stopAnswer();
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [sending, stopAnswer, modal, creatingAgent]);
   // Stop functions of the `playbook-run` job pollers this chat started, by
   // job id, so leaving the page stops them. The jobs themselves keep running
   // server-side; only the polling stops.
@@ -613,7 +715,14 @@ export default function WizardThread({
     const requested = searchParams?.get('profile') ?? null;
     if (appliedProfileParamRef.current === requested) return;
     appliedProfileParamRef.current = requested;
-    if (requested) setProfile(requested);
+    if (requested) {
+      setProfile(requested);
+      // Applied, so it leaves the URL: left there, a reload pins the profile
+      // again after the user switched back to Auto. One tick later, because
+      // on a first page load this effect can run before Next's router has
+      // taken over the history API, and the rewrite has to go through it.
+      queueMicrotask(() => consumeDeepLinkParams(WIZARD_PROFILE_PARAMS));
+    }
   }, [searchParams]);
 
   // Deep-link from the setup page: either ?issue=<finding_id> (we look up the
@@ -648,6 +757,10 @@ export default function WizardThread({
       await Promise.resolve();
       if (cancelled || issueHandledRef.current) return;
       issueHandledRef.current = true;
+      // Sent once. The guard above lasts only as long as this mount, so the
+      // parameter also leaves the URL — before the turn starts and `send`
+      // stamps `?c=` beside it — or a reload would send the starter again.
+      consumeDeepLinkParams(WIZARD_STARTER_PARAMS);
       void sendRef.current?.({ text: starter });
     })();
     return () => {
@@ -683,12 +796,12 @@ export default function WizardThread({
       // must append to the conversation the user clicked, not fork a new one.
       const hydrated: Message[] = (detail.messages ?? [])
         .filter(m => m.role !== 'system')
-        .map(m => {
+        .flatMap((m): Message[] => {
           if (m.role === 'user') {
-            return { id: m.id, role: 'user' as const, content: m.content };
+            return [{ id: m.id, role: 'user' as const, content: m.content }];
           }
           const { text, meta } = parseWizardMeta(m.content);
-          return {
+          const turn: Message = {
             id: m.id,
             role: 'assistant' as const,
             content: text,
@@ -712,6 +825,13 @@ export default function WizardThread({
             ...hydrateAttribution(meta),
             deferredToolCalls: metaDeferredToolCalls(meta),
           };
+          // A turn the person stopped is stored with what had streamed
+          // (wizard-meta `stopped`): show it as the live thread did.
+          return reloadedStoppedTurn(
+            turn,
+            meta?.stopped === true,
+            content => ({ id: `${m.id}-stopped`, role: 'system' as const, content }),
+          );
         });
       setMessages(hydrated);
       setConversationId(resumeId);
@@ -1256,6 +1376,10 @@ export default function WizardThread({
               const historyContent = withAttachedImagePaths(text, event.attachment_paths);
               setMessages(prev => prev.map(m => (m.id === userMsg.id ? { ...m, historyContent } : m)));
             }
+            // The server titled the conversation from this first message and
+            // stored the turn: refresh mounted sidebars so the row stops
+            // reading as an untitled, zero-message thread.
+            if (convId) announceConversationsChanged();
             // Read aloud (0.46 §8): the completed answer, spoken once, only
             // while the toggle is on (`speak` is a no-op otherwise). Tokens
             // are never spoken — only the server's final text.
@@ -1298,14 +1422,45 @@ export default function WizardThread({
             }));
             const banner = wizardErrorBanner(event);
             if (banner) setError(banner);
+            // The server stored this turn before it sent the event (the
+            // offline helper's answer or a specialist's refusal) and titled
+            // the conversation from it, exactly as on `done`: refresh the
+            // sidebars here too, or a first turn that ends this way — every
+            // turn on a machine with no working model — leaves its row
+            // untitled with 0 messages.
+            if (convId) announceConversationsChanged();
             setIterationStatus(null);
             break;
           }
         }
       }
     } catch (err) {
-      if ((err as { name?: string })?.name === 'AbortError') {
-        // User reissued the chat — silent abort.
+      if (isStreamAbort(err, controller.signal)) {
+        // Our own abort is never an error. A re-send, /clear, a resumed
+        // thread or leaving the page is silent. Stop keeps what streamed in
+        // the bubble and puts a muted line under it.
+        const stopped = stoppedRef.current === controller;
+        if (stopped) {
+          const noteId = makeId();
+          setMessages(prev => withStoppedTurn(
+            prev,
+            assistantId,
+            content => ({ id: noteId, role: 'system' as const, content }),
+          ));
+        }
+        // Every abort settles the mascot, the silent ones too: after Stop it
+        // goes back to waiting on this turn's cards, or to idle; after any
+        // other abort to idle. The stream's events are all that move it out
+        // of thinking / working and no more are coming, so a thread left
+        // mid-answer kept the sprite busy on every page. Done here and not
+        // in the unmount cleanup: frames already read can still publish a
+        // busy state after the cleanup has run.
+        setMascotState(mascotStateAfterAbort(stopped, pendingConfirm.length));
+        // The server stores a turn the client ended — Stop and leaving the
+        // thread alike — and titles the conversation from it, but from a
+        // task of its own once the connection has dropped: refresh the
+        // sidebars a moment later, when the row has its title and count.
+        if (convId) setTimeout(announceConversationsChanged, STOPPED_TURN_REFRESH_DELAY_MS);
       } else {
         setError(err instanceof Error ? err.message : 'Wizard chat failed');
         publishMascot({ type: 'error' });
@@ -1315,6 +1470,9 @@ export default function WizardThread({
       setIterationStatus(null);
       if (abortRef.current === controller) {
         abortRef.current = null;
+      }
+      if (stoppedRef.current === controller) {
+        stoppedRef.current = null;
       }
     }
   };
@@ -1506,7 +1664,10 @@ export default function WizardThread({
               borderColor: 'var(--border-bright)',
               color: 'var(--text-primary)',
             }}
-            disabled={sending}
+            // Not disabled while a turn streams: the next message can be
+            // typed (Enter does nothing until the turn ends), and the box
+            // keeps the focus so Esc reaches the page — a field that is
+            // disabled while focused swallows keys in some browsers.
           />
           <input
             ref={fileInputRef}
@@ -1544,14 +1705,41 @@ export default function WizardThread({
             composerRef={composerRef}
             disabled={sending}
           />
-          <button
-            type="button"
-            onClick={() => void send()}
-            disabled={sending || (!draft.trim() && attachments.length === 0)}
-            className="btn-primary px-4 py-2 text-xs font-mono"
-          >
-            {sending ? 'Asking...' : 'Send'}
-          </button>
+          {sending ? (
+            // While a turn streams the Send button is Stop (Esc does the
+            // same): it ends the answer and keeps what has arrived. The two
+            // are keyed apart so Stop is a button of its own: were Send's
+            // node reused, the focus a click left on Send would sit on Stop
+            // and Space or Enter would end the answer.
+            <button
+              key="stop"
+              type="button"
+              onClick={stopAnswer}
+              onMouseDown={refuseRepeatPress}
+              onClickCapture={dropRepeatClick}
+              title="Stop the answer (Esc)"
+              className="rounded-md border px-4 py-2 text-xs font-mono transition-colors hover:bg-[var(--bg-hover)]"
+              style={{ borderColor: 'var(--border-bright)', color: 'var(--text-primary)' }}
+            >
+              Stop
+            </button>
+          ) : (
+            <button
+              key="send"
+              type="button"
+              onClick={() => void send()}
+              // The mirror of Stop's guard: Send is back under the pointer as
+              // soon as a stop settles, and the later clicks of someone
+              // clicking Stop more than once would send the draft typed
+              // while the answer streamed.
+              onMouseDown={refuseCarriedPress}
+              onClickCapture={dropCarriedClick}
+              disabled={!draft.trim() && attachments.length === 0}
+              className="btn-primary px-4 py-2 text-xs font-mono"
+            >
+              Send
+            </button>
+          )}
         </div>
         <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] font-mono" style={{ color: 'var(--text-faint)' }}>
           <CreateAgentModal
@@ -1623,7 +1811,8 @@ export default function WizardThread({
             <span>Convene council</span>
           </a>
           <span>
-            Press Enter to send, Shift+Enter for a newline. Type{' '}
+            Press Enter to send, Shift+Enter for a newline, Esc to stop an
+            answer. Type{' '}
             <span className="text-[#76B900]">/help</span> for commands. Drop
             files into the chat to ingest them.
           </span>

@@ -104,6 +104,49 @@ def test_voice_extra_carries_the_win_arm64_marker_and_stays_outside_all() -> Non
         assert not any(r.startswith("faster-whisper") for r in _resolve_extra(extras, umbrella))
 
 
+# What each one-line installer hands pip. README promises that a PDF dropped
+# in the chat is ingested (the `rag` extra's pypdf) and that an MCP server and
+# client ship (the `mcp` extra's SDK), so both ride along with the API
+# (`serve`). `nvidia` is the NVML binding: a Mac has no NVIDIA driver for it
+# to query, so the macOS installer leaves it out.
+INSTALLER_EXTRAS = {
+    "install.sh": "serve,nvidia,rag,mcp",
+    "install.ps1": "serve,nvidia,rag,mcp",
+    "install-mac.sh": "serve,rag,mcp",
+}
+_EDITABLE_INSTALL = re.compile(r'install\s+(?:-q\s+)?-e\s+"\$NVH_REPO(?P<extras>\[[^\]"]*\])?"')
+
+
+@pytest.mark.parametrize("name", sorted(INSTALLER_EXTRAS))
+def test_installers_install_the_rag_and_mcp_extras(name: str) -> None:
+    """Every editable install an installer runs (fresh, update, venv heal, the
+    Windows on Arm retry) names the same extras, and they include `rag` and
+    `mcp`. Before this pin the Linux and Windows installers stopped at
+    `[serve,nvidia]` and the macOS one installed the bare package, so on a
+    machine set up exactly as README says a dropped PDF was skipped with
+    "pip install nvhive[rag]" and `nvh mcp` answered "MCP SDK not installed".
+    `voice` stays out: it is large and outside `all` by design."""
+    code = _shell_code_only((ROOT / name).read_text(encoding="utf-8"))
+    found = [match.group("extras") or "" for match in _EDITABLE_INSTALL.finditer(code)]
+    assert len(found) >= 3, f"{name}: expected the fresh, update and heal installs, found {found}"
+    assert set(found) == {f"[{INSTALLER_EXTRAS[name]}]"}
+
+    data = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    extras = data["project"]["optional-dependencies"]
+    wanted = INSTALLER_EXTRAS[name].split(",")
+    assert {"serve", "rag", "mcp"} <= set(wanted)
+    assert "voice" not in wanted
+    assert set(wanted) <= set(extras)
+    # The two promises, by the package that keeps each.
+    assert [Requirement(req).name for req in extras["rag"]] == ["pypdf"]
+    assert [Requirement(req).name for req in extras["mcp"]] == ["mcp"]
+    # Every extra an installer names is also in `dev`, which CI installs before
+    # the suite runs, so the set is resolved together on every push.
+    dev = set(_resolve_extra(extras, "dev"))
+    for extra in wanted:
+        assert set(_resolve_extra(extras, extra)) <= dev
+
+
 def test_runtime_dependencies_match_imports() -> None:
     data = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     names = {re.split(r"[\[<>=!;\s]", dep, maxsplit=1)[0] for dep in data["project"]["dependencies"]}
@@ -1204,6 +1247,25 @@ def test_wizard_persona_includes_proactive_repair_instructions() -> None:
     assert "everything just works out of the box" in persona
 
 
+def test_wizard_persona_says_it_is_also_the_chat() -> None:
+    """The chat home is the Wizard. Its persona told it one sentence is usually
+    enough and that it is a mission-control mentor, and nothing told it that it
+    is also the place where people ask for writing: asked for an essay it
+    sometimes answered that this was "outside my mission-control bandwidth" and
+    sent the user to "the chat interface". The persona now says the work is
+    done here, at the length it needs, and that nobody is sent elsewhere.
+    """
+    persona = (
+        ROOT / "nvh" / "integrations" / "wizard" / "personality.py"
+    ).read_text(encoding="utf-8")
+
+    assert "You are also the chat:" in persona
+    assert "do\n    it here, in full, at the length the task needs" in persona.replace("\r\n", "\n")
+    assert "you are the model they are talking to" in persona
+    # The brevity rule stays, scoped to status and guidance.
+    assert "One sentence is usually enough" in persona
+
+
 def test_system_console_probe_timeout_matches_probe_interval() -> None:
     """The SystemConsole's /v1/health probe must use a generous-enough
     timeout for cold cloud-GPU rigs. Real-rig photo 2026-05-22 showed a
@@ -1464,6 +1526,32 @@ def test_install_sh_uses_services_start_for_verified_bringup() -> None:
     assert "services start" in fn_block.split("Service bring-up failed", 1)[1]
 
 
+def test_reconnect_hint_names_the_command_that_brings_services_back() -> None:
+    """install.sh's closing block used to say "On reconnect: just type 'nvh'".
+    Bare `nvh` opens the terminal REPL and starts neither the API nor the
+    WebUI, so someone following the hint got a chat prompt and a browser tab
+    that could not reach anything. The command that brings Ollama, the API
+    and the WebUI back behind their health gates is `nvh services start
+    --open`, the one the installer runs itself in launch_webui_after_install."""
+    install = (ROOT / "install.sh").read_text(encoding="utf-8")
+    hints = [
+        line for line in install.splitlines()
+        if "On reconnect" in line and line.lstrip().startswith("echo")
+    ]
+    assert len(hints) == 1
+    assert "nvh services start --open" in hints[0]
+    assert "just type" not in hints[0]
+
+    # No installer or launcher points a returning user at bare `nvh` for this.
+    for name in ("install.sh", "install.ps1", "install-mac.sh", "start-linux.sh"):
+        assert "On reconnect: just type" not in (ROOT / name).read_text(encoding="utf-8")
+
+    # The command the hint names exists, with that flag.
+    cli = (ROOT / "nvh" / "cli" / "main.py").read_text(encoding="utf-8")
+    assert '@services_app.command("start")' in cli
+    assert '"--open/--no-open"' in cli
+
+
 def test_services_start_uses_rich_live_progress_table() -> None:
     """The `nvh services start` command must show a Rich Live table with
     per-service rows that update in place (waiting → starting → healthy
@@ -1495,8 +1583,13 @@ def test_services_start_uses_rich_live_progress_table() -> None:
     # the success-banner is printed.
     assert "All services healthy" in body
     assert "raise typer.Exit(1)" in body
-    # The success message references the actual webui port.
-    assert "Browser → http://localhost:" in body
+    # The success message references the actual webui port, through
+    # services.webui_url: 127.0.0.1 or wherever the WebUI answers. A
+    # hard-coded localhost can resolve to ::1, where it does not.
+    assert "home_url = webui_url(webui_port" in body
+    # Escaped: a bracketed IPv6 host is otherwise read as console markup.
+    assert 'dest = f"Browser → {escape(home_url)}"' in body
+    assert "localhost" not in body
 
 
 def test_start_pipeline_threads_on_step_begin_callback() -> None:

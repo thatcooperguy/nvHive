@@ -15,6 +15,7 @@
  */
 
 import AgentAvatar from '@/components/AgentAvatar';
+import { MarkdownContent } from '@/components/ChatMessage';
 import {
   isWizardDeliberateRefusal,
   type AgentProfileSchema,
@@ -148,11 +149,13 @@ export default function MessageBlock({
         </div>
       )}
       <div
-        className={`max-w-[80%] rounded-lg border px-3 py-2 text-sm whitespace-pre-wrap ${
-          isUser ? '' : 'shadow-sm'
+        className={`max-w-[80%] rounded-lg border px-3 py-2 text-sm ${
+          // The user's words are kept as typed; chat-user-bubble (globals.css)
+          // is readable in both themes. The answer is markdown.
+          isUser ? 'chat-user-bubble whitespace-pre-wrap' : 'shadow-sm'
         }`}
         style={{
-          background: isUser ? '#f7fdf0' : 'var(--bg-card)',
+          background: isUser ? undefined : 'var(--bg-card)',
           borderColor: isUser
             ? 'var(--border-green)'
             : (accent ? `${accent}55` : 'var(--border)'),
@@ -170,7 +173,7 @@ export default function MessageBlock({
             {profile.title}
           </div>
         )}
-        <div>{message.content}</div>
+        {isUser ? <div>{message.content}</div> : <MarkdownContent content={message.content} />}
 
         {isUser && message.attachments && message.attachments.length > 0 && (
           <div className="mt-2 flex flex-wrap gap-1.5" aria-label="Attached images">
