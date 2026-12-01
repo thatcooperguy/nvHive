@@ -836,7 +836,14 @@ class TestGlobToolsStayInTheWorkspace:
 
     @pytest.mark.parametrize("tool", ["list_files", "search_files"])
     @pytest.mark.parametrize("pattern", [
-        "../outside/*", chr(92) * 2 + "attacker-host" + chr(92) + "share" + chr(92) + "*", "//attacker-host/share/*",
+        "../outside/*",
+        "//attacker-host/share/*",
+        # A backslash UNC path is a network path on Windows only; elsewhere it
+        # is an odd file name inside the workspace.
+        pytest.param(
+            chr(92) * 2 + "attacker-host" + chr(92) + "share" + chr(92) + "*",
+            marks=pytest.mark.skipif(not sys.platform.startswith("win"), reason="UNC paths are a Windows thing"),
+        ),
     ])
     def test_a_pattern_that_points_out_is_refused_before_anything_is_walked(self, box, monkeypatch, tool, pattern) -> None:
         """Dropping the matches afterwards was not enough: the walk is the harm
