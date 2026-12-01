@@ -496,21 +496,22 @@ runs `pip-audit` over that resolved set on every push to `main`, every pull
 request against it and on manual dispatch (`.github/workflows/ci.yml`; it
 reports findings as warnings rather than failing the build).
 
-Findings accepted at 0.46.0 and again at 0.47.0. The first audit that
-produced a result (the run for `0231a9e`, after `--strict` was dropped)
-listed thirteen advisories
+One finding was accepted at 0.46.0 and again at 0.47.0, and is closed in
+0.47.1. The first audit that produced a result (the run for `0231a9e`, after
+`--strict` was dropped) listed thirteen advisories
 against `filelock` 3.32.7 (CVE-2026-112907 through CVE-2026-112940; fixed in
-4.2.1, one in 4.0.9). `filelock` is not a dependency nvHive names or imports:
-it arrives through `litellm`, which pins `filelock<4.0,>=3.16.1`, and through
-`huggingface_hub`, so the fixed line cannot be installed until litellm lifts
-its pin. The advisories concern the lock classes' handling of planted
+4.2.1, one in 4.0.9). `filelock` is not a package nvHive imports: it arrives
+through `litellm`, which pinned `filelock<4.0,>=3.16.1`, and through
+`huggingface_hub`, so the fixed line could not be installed until litellm
+lifted its pin. The advisories concern the lock classes' handling of planted
 symlinks, side files and file modes in the directory that holds a lock, and
 need a local user who can create names in that directory; nvHive's caches
-live under the user-owned `NVH_HOME` layout. The finding is accepted for
-0.46.0 and re-accepted for 0.47.0 (the run for `e99d3c2`, the last `main`
-run before that tag, lists the same thirteen; litellm still pins `<4.0`), and
-the floor moves to `filelock>=4.2.1` as soon as litellm allows it (the weekly
-model-currency run and Dependabot surface that release).
+live under the user-owned `NVH_HOME` layout. litellm now requires
+`filelock<5,>=3.16.1`: the run for `0c00ef7` resolved litellm 1.111.1 with
+filelock 4.3.2 and `pip-audit` reported no known vulnerabilities. Since
+0.47.1 `pyproject.toml` declares `filelock>=4.2.1`, because an install
+upgraded in place would otherwise keep the old pair; a fresh install
+resolved the fixed line already.
 
 The `serve` extra names `bcrypt` itself since 0.47.1 (it arrived through
 `passlib[bcrypt]` before; passlib's last release cannot hash under bcrypt 5
