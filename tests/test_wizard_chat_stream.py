@@ -1119,6 +1119,11 @@ async def _stopped_writes_done() -> None:
 
     while chat_mod._STOPPED_TURN_WRITES:
         await asyncio.gather(*list(chat_mod._STOPPED_TURN_WRITES))
+        # Since Python 3.12 a gather of tasks that are already done completes
+        # without suspending, and the done-callback that takes a task out of
+        # the set is still queued: without this yield the loop spins forever
+        # (CI's 3.12 jobs hung here; 3.11 always suspended in the gather).
+        await asyncio.sleep(0)
 
 
 def _stalling_engine(first: list[str]) -> MagicMock:
