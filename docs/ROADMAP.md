@@ -289,13 +289,11 @@ engine or CLI, not yet surfaced in the WebUI) · **open** (wanted, unscheduled)
   The first-run path has no test that drives a browser in CI: `scripts/demo/
   verify.js` does it against a live stack by hand. A CI job with a stub model
   is the durable fix for the class of defect 0.47.1 was made of.
-- **Accepted dependency finding (0.46.0, re-accepted at 0.47.0).** `pip-audit`
-  lists thirteen advisories against `filelock` 3.32.x (fixed in 4.2.1); it
-  arrives through `litellm`, which pins `filelock<4.0`, and nvHive imports
-  none of its API. The last `main` run before 0.47.0 lists the same thirteen.
-  Accepted with the reason in SECURITY.md; the floor becomes
-  `filelock>=4.2.1` the moment litellm allows 4.x (watch the weekly
-  model-currency run and Dependabot for that litellm release).
+- **Accepted dependency finding (0.46.0, 0.47.0): closed in 0.47.1.**
+  `pip-audit` listed thirteen advisories against `filelock` 3.32.x (fixed in
+  4.2.1) while `litellm` pinned `filelock<4.0`. litellm allows 4.x now, the
+  audit of `main` reports no known vulnerabilities, and `pyproject.toml`
+  declares `filelock>=4.2.1` so that an install upgraded in place moves too.
 - **Carried from 0.45.** The five items held out of the 2026-11-01 tag
   shipped in 0.46.0 and are listed in the 0.46 row above.
   Left from them: a `cost_known` column on `conversation_messages`, so a

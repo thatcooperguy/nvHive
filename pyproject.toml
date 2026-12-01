@@ -37,6 +37,11 @@ dependencies = [
     # current model DB; floor unchanged, verified through 1.106.6 for 0.44.1
     # (tests/test_litellm_surface.py pins the surface).
     "litellm>=1.99",
+    # A floor on a package nvHive does not import. filelock 3.x carries the
+    # thirteen advisories SECURITY.md lists (fixed in 4.2.1) and arrives
+    # through litellm and huggingface_hub; litellm capped it below 4 until
+    # recently. Without the floor an upgrade in place keeps the old pair.
+    "filelock>=4.2.1",
     "pydantic>=2.0",
     "sqlalchemy[asyncio]>=2.0",
     "aiosqlite>=0.20",
