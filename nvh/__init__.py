@@ -1,6 +1,6 @@
 """NVHive — Multi-LLM Orchestration Platform."""
 
-__version__ = "0.47.0"
+__version__ = "0.47.1"
 
 import os as _os
 

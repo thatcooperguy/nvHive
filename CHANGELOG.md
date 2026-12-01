@@ -2,6 +2,283 @@
 
 ## [Unreleased]
 
+## [0.47.1] - 2026-12-01
+
+What 0.47 should have been. 0.47.0 was prepared and never tagged, and
+recording the product for the README showed why that was lucky: the first
+question a new user asked vanished and the empty state came back. Nothing had
+caught it because nothing drove the real page against a real model; the smoke
+check posts to the API and the web tests pin source text. Three passes
+followed. Recording the real WebUI on an RTX 3090 with one local model found
+the first-run defects one scene at a time. An audit read every promise in the
+README, the docs and the roadmap against the code (264 checked: 95 wired end
+to end, 81 partial, 3 missing, the rest deferred, hardware-gated or the
+owner's), and every gap it reported was re-checked by a second reader. Four
+rounds of adversarial review of the fixes then confirmed 27 further defects,
+14 more in the fixes for those, 9 in the fixes for those, and a last 8,
+all minor.
+This release closes the ones a first-time user meets and the security ones;
+the rest are named in `docs/ROADMAP.md`.
+
+Upgrading: restart a WebUI left running from an older build (`nvh services
+restart`): it stays bound to every interface until then. `nvh webui` now opens
+`http://127.0.0.1:<port>`, a different browser origin from
+`http://localhost:<port>`, so theme, mascot and Read-aloud preferences saved
+under the old address start at their defaults (the old address still works).
+Opening the WebUI from another machine now takes `NVH_WEBUI_HOST=0.0.0.0`
+with `HIVE_API_KEY` set, or an SSH tunnel. Re-run the installer to get the
+`rag` and `mcp` extras on an existing install (`nvh update` does not add
+them). A Prometheus scraper of a keyed API must send the key.
+
+Not in this release: Ask, Convene and Poll still send each message on its own
+(only the Wizard carries the conversation), model installs still have no job
+behind them, a keyed WebUI still has nowhere to enter its key, users-mode
+roles are still not enforced, the release binaries still ship without PDF
+ingest and MCP, and nothing restarts the services after a reboot. All of it,
+with the code locations, is under Known follow-ups in the roadmap.
+
+### Added
+- **The Wizard has a Stop, and a stopped turn is kept.** While an answer
+  streams, Send is **Stop** and Esc does the same (not while a dialog is open
+  or another field has the key). Stopping keeps what had arrived, puts
+  `Stopped. The answer above is as far as it got.` under it, and is never
+  shown as an error. The server stores the question and the partial answer
+  (`stopped: true` in the row's meta tail, a new documented key), names the
+  model that was answering, and logs what finished iterations spent, so a
+  reload shows the same thread instead of an untitled, empty one
+  (`web/components/chat/WizardThread.tsx`, `web/lib/chatStream.ts`,
+  `wizard_chat_stream` in `nvh/integrations/wizard/chat.py`).
+- **The one-line install delivers PDF ingest and MCP.** `install.sh` and
+  `install.ps1` install `nvhive[serve,nvidia,rag,mcp]` (they stopped at
+  `[serve,nvidia]`) and `install-mac.sh` installs `[serve,rag,mcp]` (it
+  installed the bare package). A PDF dropped in the chat is parsed instead of
+  skipped with a pip hint, and `nvh mcp` no longer answers `MCP SDK not
+  installed` on a machine set up exactly as the README says. `voice` stays
+  out; the single-file release binaries are still built with `[serve,nvidia]`.
+- **`nvh webui --host` and `NVH_WEBUI_HOST`.** The bind address of the WebUI
+  (default `127.0.0.1`); the flag wins, and `nvh services start` hands the
+  variable to the WebUI it spawns. A non-loopback bind prints one warning
+  naming the API proxy and `HIVE_API_KEY`.
+- **The README shows the product working.** Three recordings of real sessions
+  (the first answer, a confirmation card that saves a note, the four modes and
+  the sidebar) made by `scripts/demo/`, a recorder that drives the WebUI in a
+  headless browser against a live API and a local model, and a
+  `scripts/demo/verify.js` that checks the same paths: the first question
+  shows its answer, Stop, a reload, a starter link, Ask on the local model.
+  The three stills in `docs/WEBUI.md` were retaken with it.
+
+### Fixed
+- **The first answer shows.** On the first message the Wizard thread creates
+  its conversation; the chat page followed the new id into the thread's React
+  key, the thread remounted mid-stream, and the empty state came back with an
+  untitled row in the sidebar (the answer was generated and stored, and
+  appeared after a reload). The key is its own state now and changes only
+  when you open another thread or start a new one (`web/lib/wizardThreadKey.ts`).
+  The same remount made a `/?starter=` link create conversation after
+  conversation.
+- **The Wizard uses real tool calls with the model you have.** The router
+  names catalog models and does not know what is installed, so on a fresh
+  machine it named one that was never pulled; the Ollama provider recovered
+  with the installed model, but the Wizard had already asked about the
+  missing one, been told "no tools", and taught the stand-in a text marker
+  that small models follow only some of the time: they announced a tool and
+  stopped. `OllamaProvider.served_model()` now resolves the tag that will
+  answer before the request, so the stand-in gets native function calling.
+  Measured here with `gemma4:e4b`: 0 of 10 streamed first answers used a
+  tool or said anything about the machine before; after, 12 of 12 were
+  either grounded by a tool or a complete direct answer.
+- **The Wizard does the writing you ask for.** Its persona said one sentence
+  is usually enough and that it is a mission-control mentor; nothing said it
+  is also the chat. Asked for an essay it sometimes answered that this was
+  outside its role and pointed at "the chat interface", which is the page
+  the user was on. The persona says the work is done here, at the length it
+  needs, and that nobody is sent elsewhere (1 of 9 writing requests was
+  deflected before, 0 of 9 after).
+- **The answer's footer names the model that answered.** The reply and the
+  stored row carried the router's pick (`ollama · nemotron3:33b` on a machine
+  whose only chat model was `gemma4:e4b`); they carry the served model now
+  (`_answering_model`).
+- **The thread is readable, in both themes.** Your own message was light text
+  on a pale bubble in the dark theme, in the Wizard and in Ask; both use the
+  theme-aware `chat-user-bubble` class that was already in the stylesheet.
+  Wizard answers render as markdown instead of showing asterisks and
+  backticks; paragraphs have a dark-theme colour; a code block names its own
+  text colour (it inherited the bubble's and was black on black in the light
+  theme); a numbered list keeps the numbers the model wrote across blank
+  lines and code blocks instead of restarting at 1.
+- **The sidebar no longer runs under the page.** It was 24 px taller than its
+  container on every page, so Collapse sat below the window, and the fixed
+  Debug Report button covered the Settings row and the service status. The
+  rail fills its container and its footer clears the button.
+- **The session pill says what happened.** The web's parser turned the
+  server's "nothing counted yet" into "cost unknown" and dropped the pair
+  count, so every fresh tab read `cloud ≥ $0.0000 · cost unknown` (0.47.0's
+  screenshot shows it). A fresh tab reads `cloud $0.0000`, a local answer
+  `local only`, and the pill re-reads the ledger when a turn ends instead of
+  up to a minute later. The sidebar row gets its title and message count at
+  the same moment.
+- **The installer lands on the chat.** `nvh services start --open`, `nvh
+  webui` and the desktop launcher opened `/setup`; the 0.47 design puts a new
+  user on the chat home, which carries the guided first run. They open the
+  root URL and say where setup lives.
+- **Ask sees the model you installed.** The model list came from the cloud
+  catalog and the bundled local catalog, so a model pulled by hand was
+  invisible: the hero read "Installed local models 0", offered an install,
+  and Ask defaulted to a cloud model with no key. The list includes what
+  Ollama has (no embedding models), defaults to it when no cloud provider is
+  reachable, and never replaces a model you picked (`web/lib/modelChoice.ts`).
+  "Switch and submit" now submits with the model it switched to.
+- **Ask and Convene are no longer cut off after 60 seconds.** The page ended
+  every answer one minute after it began, however steadily it was arriving.
+  It waits on silence instead: more than three minutes with nothing arriving
+  (longer than the API's own stall limit for a local model), and it says so
+  in the thread and keeps what arrived.
+- **A starter link is sent once.** `starter`, `issue` and an applied `profile`
+  leave the URL as soon as the thread has acted on them, so a reload resumes
+  `/?c=<id>` instead of sending the starter again.
+- **A portrait you generate or upload is used.** Generate Portrait asked for
+  an image before the agent existed (always a 404, shown as one fixed "isn't
+  configured" sentence) and sent no key; it saves the agent first, sends the
+  key, and shows the server's own reason. And the profile listing never named
+  a saved portrait, so every agent showed a monogram after the modal closed;
+  it names the file when there is one. A picked image no longer follows the
+  modal to the next agent, and the upload preview renders.
+- **The mascot no longer sits on the Install buttons**, and its invisible
+  wrapper no longer swallows clicks beside it (`--nvh-mascot-gutter`).
+- **A model install says what leaving does to it.** The row says the download
+  carries on if you open another page (the bar does not come back) and stops
+  on a reload; the browser asks first for as long as a pull is running,
+  wherever you are in the app; a pull that ends without a result is an error
+  on the row instead of a bar that never finishes.
+- **`nvh costs` works.** It crashed on every run (an inner coroutine shadowed
+  the helper that runs it) and behind it read a table nothing writes. It reads
+  the real ledger: queries, cloud and local split, tokens, spend and savings
+  for `today`, `week` or `month`, with `cost unknown` where no price exists.
+- **Users mode works.** Registering answered 409 and logging in 500 on any
+  install that resolved bcrypt 5 (passlib's last release cannot hash under
+  it), and every request carrying a login token was a 500 (its stored expiry
+  was compared with an aware "now"). `nvh/auth/auth.py` calls `bcrypt`
+  itself, which the `serve` extra now names, and reads the expiry as UTC;
+  existing password hashes still verify. `tests/test_auth_login_token.py`
+  walks register, login and a protected route, which nothing did before.
+- **A stop is stored wherever it lands.** A stop that arrived while the
+  stream was building its fallback answer (the model call had failed) was
+  raised inside the error branch and stored nothing; it is stored like any
+  other stopped turn. The stream's response closes its generator when it
+  stops sending instead of leaving that to the garbage collector, so the
+  stopped turn is written at once (`_ClosingStreamingResponse`). A finished
+  turn whose provider reported no usage keeps its ledger row when the
+  client leaves during the final write.
+- **Stop and Send do not take each other's clicks.** The second click of a
+  double-click on Send no longer stops the answer it started, and a third
+  and later click on Stop is always meant, so clicking Stop repeatedly
+  works. No click carried over from Stop sends the draft typed while the
+  answer streamed, and none leaves the focus on Send for the next Enter.
+- **A code block under a list item ends where it ends.** A closing fence
+  indented a little deeper than its opening one (a common slip of small
+  models) was not a close, and the rest of the answer was shown as code
+  (`web/lib/markdownBlocks.ts`).
+- **`nvh webui --host ::1` prints its URL.** The bracketed address was read
+  as console markup and vanished from the line; URLs are escaped.
+- **The reconnect hint names the command that works.** `install.sh` ended with
+  "just type 'nvh'", which opens the terminal chat and starts nothing; it says
+  `nvh services start --open`.
+
+### Security
+- **`nvh webui` binds loopback.** It started Next.js with only a port, which
+  binds every interface, and the Next.js server proxies `/api/*` to the API:
+  on a shared network another machine reached an open-mode API, the log tails,
+  the debug report and the start-API route through port 3000. It passes
+  `-H 127.0.0.1` now, as `nvh serve` and `nvh mcp` do.
+- **Creating an account takes the key, an admin's token or the machine
+  itself.** `POST /v1/auth/register` took anyone, its first caller became
+  admin, and a user's token is admitted ahead of `HIVE_API_KEY`, so a keyed
+  API was one registration from open. In open mode a registration is accepted
+  only from this machine. A request relayed by a proxy (the WebUI's rewrite
+  stamps `X-Forwarded-Host`) is not this machine: in open mode it can neither
+  register nor approve a privileged call. The header counts when it is
+  present, whatever its value (the rewrite sends it empty for a request
+  without a `Host`).
+- **`/v1/smart` runs only tools that look.** It ran a detected delete, kill,
+  install, move or download at once, and its agent loop had the terminal's
+  whole tool set. Only an allow-list of nine look-only tools runs unasked
+  now (processes, containers, packages, system information, disk usage and
+  finding files by name under the home folder only, reading a file in the
+  working directory, a web search), pinned whole in the tests; everything
+  else answers its confirmation card and runs nothing, on both branches.
+  A place other than `~` for the two tools that take one is refused as
+  text and never opened (a UNC path would have made a Windows server sign
+  in to a host the caller named). That includes
+  starting a program, a notification, the clipboard, the environment,
+  arbitrary HTTP requests and page fetches (they reach loopback and cloud
+  metadata addresses for the caller), sending an image to a vision model,
+  and searching or listing files by glob.
+- **`list_files` and `search_files` stay in the workspace.** Their directory
+  was held to the workspace and what the pattern matched was not, so
+  `../../.ssh/*` listed, and searched, outside it, for the Wizard and the
+  terminal agent as well. A pattern that points outside is refused before
+  anything is walked (on Windows a UNC pattern signed the server in to the
+  host it named), matches outside the workspace are dropped, and
+  `search_files` skips the key files `read_file` refuses.
+- **A key file is a key file under any spelling.** The list of files never
+  read into a model's context (`.env`, `id_rsa`, `credentials.json` and the
+  rest) was compared with the name as typed. Windows opens `.env` as
+  `.env.`, `.env::$DATA` or its 8.3 short name, and a link can carry any
+  name; `read_file` and `search_files` check the resolved name too.
+- **An approval must come from this machine when the bind address is
+  unknown.** An API started as a bare `uvicorn nvh.api.server:app --host
+  0.0.0.0` records no bind host, so the open-mode check that refuses a
+  privileged approval on a network bind did not fire, and a client that
+  named a loopback `Host` passed. With no bind host on record the peer
+  address decides, and every loopback address counts as this machine
+  (`127.0.0.0/8`, `::1`, the IPv4-mapped form).
+- **Two tools no longer build a command line from text.** `kill_process`
+  passed the process name through a shell and `notify` pasted its title and
+  message into a PowerShell script, a `cmd` line and an AppleScript, so a
+  quote in either ran what followed, from the terminal's agent loop as well.
+  Both pass arguments (and, for PowerShell, environment variables); on macOS
+  a `--` keeps a title that starts with a dash from being read as an option.
+- **Six routes take the key.** `/metrics`, `/v1/metrics`, `/v1/system/gpu`,
+  `/v1/system/recommendations`, `/v1/quota` and `/v1/quota/{provider}`
+  answered a keyed API without it. The avatar route no longer takes a
+  caller-chosen `home_dir` (it created that directory and parsed the YAML in
+  it) and serves a saved avatar only with the key.
+- **`nvh webui` no longer writes `/etc/hosts` through sudo.** It appended the
+  `nvhive` alias with `sudo -n` wherever passwordless sudo existed: a root
+  write with no approval card. The module starts no process now and hands
+  back the command you can run yourself.
+- **The Debug Report is redacted, as the README said.** The route returned raw
+  log tails and paths. Keys, tokens and passwords read `[redacted]` and the
+  home directory reads `~`, by pattern (`web/lib/redact.ts`); the modal says
+  so and says to read it before posting. Command output is masked before
+  it is cut to length, and the partial first line of a cut window is
+  dropped, so a tail that begins inside a path or a key is not left
+  unrecognised.
+- **The accepted `filelock` finding is closed.** `pip-audit` listed thirteen
+  advisories against `filelock` 3.x at 0.46.0 and 0.47.0, accepted because
+  `litellm` capped it below the fixed line. litellm allows 4.x now; the
+  audit of `main` reports no known vulnerabilities, and the package
+  declares `filelock>=4.2.1` so an install upgraded in place gets it too
+  (pip may move `litellm` forward to satisfy it).
+- **SECURITY.md and PRIVACY.md say what the code does** (each in its own
+  commit). SECURITY.md: who may register, the keyed routes, the smart route,
+  the WebUI's bind and its unauthenticated Node routes, the keyring (every
+  `nvh` command reads it; `NVH_USE_KEYRING` governs only the in-process
+  lookups), and a Known limits list that now names users-mode roles, the
+  terminal agent's `auto` tools and the keyed WebUI. PRIVACY.md: LLM7, the
+  keyless tier that is on by default, as a destination; attached images,
+  dictation and image prompts; what the Wizard adds to a prompt; NVIDIA as a
+  provider when you add its key; no `~/.hive`; no `nvh telemetry` command.
+
+### Changed
+- **Docs corrected against the code.** MODELS.md no longer says vision is
+  installed on every GPU (the installer pulls only the chat model; the matrix
+  already said which picks see images) or that a pull's progress survives
+  navigation. GETTING_STARTED.md says what the installer installs, that
+  nothing starts by itself after a reboot, and what the Debug Report is.
+  WEBUI.md, INTEGRATIONS.md, CONFIGURATION.md (`NVH_WEBUI_HOST`, the `stopped`
+  meta key), MAINTAINERS.md, TESTING.md and MASCOT.md follow the changes above.
+
 ## [0.47.0] - 2026-11-06
 
 The simplify release: a first-time user should open nvHive and have it just
